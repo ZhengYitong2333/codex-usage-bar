@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import codex_usage
+import codex_routes
 import quota_api
 
 
@@ -26,6 +27,13 @@ def local_data(latest=True):
 
 class QuotaTests(unittest.TestCase):
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        route = patch.object(codex_routes, 'ROUTE_FILE', Path(directory.name) / 'route.json')
+        proxy = patch.object(codex_routes, 'PROXY_FILE', Path(directory.name) / 'proxy.json')
+        for override in (route, proxy, patch.object(codex_routes, 'getproxies', return_value={})):
+            override.start()
+            self.addCleanup(override.stop)
         usage = patch.object(quota_api, 'query_usage', side_effect=quota_api.QuotaQueryError('Fixture'))
         self.usage_query = usage.start()
         self.addCleanup(usage.stop)
@@ -37,6 +45,14 @@ class QuotaTests(unittest.TestCase):
         windows = codex_usage.quota_windows(snapshot)
         self.assertIsNone(windows['primary'])
         self.assertEqual(windows['secondary']['window_minutes'], 10080)
+
+    def test_plan_type_is_exposed_and_optional(self):
+        with_plan = response()
+        with_plan['rateLimitsByLimitId']['codex']['planType'] = 'pro'
+        model = codex_usage.ui_model(dict(local_data(),
+                                          latest={'timestamp': 999, 'limits': quota_api.normalize(with_plan)}))
+        self.assertEqual(model['plan'], 'pro')
+        self.assertIsNone(codex_usage.ui_model(local_data())['plan'])
 
     def test_legacy_response_and_zero_usage(self):
         value = quota_api.normalize({'rateLimits': {'primary': {
@@ -117,6 +133,55 @@ for line in sys.stdin:
             result = quota_api.query(Path('.'), timeout=3)
         self.assertEqual(result['limits'], quota_api.normalize(response()))
         self.assertTrue(all(process.poll() is not None for process in processes))
+
+    def test_route_reuse_expiry_and_failover(self):
+        proxy = 'http://localhost:8080'
+        offline = quota_api.ConnectionFailure('offline')
+        with patch.object(codex_routes, 'proxy_settings', return_value=(proxy, 'localhost')), \
+             patch.object(codex_routes.time, 'time') as clock, \
+             patch.object(quota_api, '_request') as rpc:
+            def check(method, now, replies, expected):
+                clock.return_value = now
+                rpc.reset_mock()
+                rpc.side_effect = replies
+                self.assertEqual(quota_api.account_request(Path('.'), method), 'ok')
+                envs = [call.args[2] for call in rpc.call_args_list]
+                self.assertEqual([env.get('HTTPS_PROXY') for env in envs], expected)
+                for env in envs:
+                    self.assertEqual(env['NO_PROXY'], 'localhost' if 'HTTPS_PROXY' in env else '*')
+                    self.assertNotIn('https_proxy', env)
+                    self.assertNotIn('ALL_PROXY', env)
+
+            quota, usage = 'account/rateLimits/read', 'account/usage/read'
+            check(quota, 100, [offline, 'ok'], [None, proxy])
+            check(usage, 7299, ['ok'], [proxy])
+            check(quota, 7300, ['ok'], [None])
+            check(usage, 7301, [offline, 'ok'], [None, proxy])
+            check(quota, 7302, [offline, 'ok'], [proxy, None])
+
+    def test_semantic_errors_do_not_retry_or_cache(self):
+        with patch.object(codex_routes, 'proxy_settings', return_value=('http://localhost:8080', '')), \
+             patch.object(quota_api, '_request') as rpc:
+            for message in ('401 unauthorized', '429 too many requests', '403 forbidden'):
+                rpc.reset_mock()
+                rpc.side_effect = quota_api.api_error({'message': message})
+                with self.assertRaises(quota_api.QuotaQueryError):
+                    quota_api.query(Path('.'))
+                rpc.assert_called_once()
+                self.assertFalse(codex_routes.ROUTE_FILE.exists())
+
+    def test_gui_uses_proxy_from_install_without_storing_credentials(self):
+        path = codex_routes.ROUTE_FILE.with_name('proxy.json')
+        with patch.object(codex_routes, 'PROXY_FILE', path), patch.dict(os.environ, {}, clear=True), \
+             patch.object(codex_routes, 'getproxies', return_value={}):
+            os.environ.update(https_proxy='http://localhost:8080', no_proxy='localhost')
+            codex_routes.remember_install_proxy()
+            os.environ.clear()
+            self.assertEqual(codex_routes.proxy_settings(), ('http://localhost:8080', 'localhost'))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            os.environ['HTTPS_PROXY'] = 'http://user:example@localhost:8080'
+            codex_routes.remember_install_proxy()
+            self.assertFalse(path.exists())
 
     def test_timeout_terminates_query_process(self):
         real_popen = subprocess.Popen

@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+import codex_routes
 import metrics
 from settings import SUPPORT, atomic_write
 
@@ -102,6 +103,20 @@ def service_registration():
     return info
 
 
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def local_json(info, path, timeout):
+    request = urllib.request.Request(info['url'].rstrip('/') + path,
+                                     headers={'Accept': 'application/json'})
+    password = info.get('password')
+    if isinstance(password, str):
+        token = base64.b64encode(f'opencode:{password}'.encode()).decode('ascii')
+        request.add_unredirected_header('Authorization', 'Basic ' + token)
+    with LOCAL_OPENER.open(request, timeout=timeout) as response:
+        return json.load(response)
+
+
 def usage_limits(timeout=8):
     """Go allowance and Console budgets from the local OpenCode service.
 
@@ -111,18 +126,9 @@ def usage_limits(timeout=8):
     info = service_registration()
     if info is None:
         return None, 'unavailable'
-    request = urllib.request.Request(
-        info['url'].rstrip('/') + '/api/experimental/usage/limits',
-        headers={'Accept': 'application/json'},
-    )
-    password = info.get('password')
-    if isinstance(password, str):
-        token = base64.b64encode(f'opencode:{password}'.encode()).decode('ascii')
-        request.add_header('Authorization', 'Basic ' + token)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = json.load(response)
-            return (data, 'ok') if isinstance(data, dict) else (None, 'signed_out')
+        data = local_json(info, '/api/experimental/usage/limits', timeout)
+        return (data, 'ok') if isinstance(data, dict) else (None, 'signed_out')
     except urllib.error.HTTPError as error:
         if error.code in (401, 403):
             raise OpenCodeError('OpenCode 本地服务认证失败') from None
@@ -187,29 +193,49 @@ def console_server(credential):
     return server.rstrip('/')
 
 
+class ConsoleConnectionError(OpenCodeError):
+    """The remote request can be retried on another route."""
+
+
 def console_request(url, credential, timeout=8, org_header='x-org-id'):
-    request = urllib.request.Request(url, headers={
-        # The Go edge rejects urllib's default Python User-Agent.
-        'User-Agent': 'CodexUsageBar/1.0',
-        'Accept': 'application/json',
-        'Authorization': 'Bearer ' + credential['token'],
-    })
+    # macOS curl supports the same HTTP(S) and SOCKS proxies as the Codex CLI.
+    # Feed private headers on stdin so they never appear in the process arguments.
+    headers = ['Authorization: Bearer ' + credential['token']]
     org_id = credential.get('org_id')
     if isinstance(org_id, str) and org_id:
-        request.add_header(org_header, org_id)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        if error.code == 401:
-            raise OpenCodeError('OpenCode 登录凭据已失效，请重新登录') from None
-        if error.code == 403:
-            raise OpenCodeError('OpenCode 额度查询被拒绝（HTTP 403），请检查 Go 订阅或访问权限') from None
-        raise OpenCodeError('OpenCode Console 额度接口暂时不可用') from None
-    except http.client.HTTPException:
-        raise OpenCodeError('OpenCode 额度响应不完整，请稍后重试') from None
-    except (urllib.error.URLError, OSError, ValueError):
-        raise OpenCodeError('OpenCode 额度查询失败，请稍后重试') from None
+        headers.append(f'{org_header}: {org_id}')
+    if any('\r' in header or '\n' in header for header in headers):
+        raise OpenCodeError('OpenCode 凭据格式不正确')
+    command = ['/usr/bin/curl', '--disable', '--silent', '--location', '--globoff',
+               '--proto', '=http,https', '--proto-redir', '=https', '--max-time', str(timeout),
+               '--user-agent', 'CodexUsageBar/1.0', '--header', 'Accept: application/json',
+               '--header', '@-', '--write-out', '\n%{http_code}', '--url', url]
+
+    def request(env):
+        try:
+            result = subprocess.run(command, input=('\n'.join(headers) + '\n').encode(),
+                                    capture_output=True, timeout=timeout + 1, env=env)
+        except subprocess.TimeoutExpired:
+            raise ConsoleConnectionError('OpenCode 额度查询超时，请稍后重试') from None
+        except OSError:
+            raise OpenCodeError('无法启动 OpenCode 额度查询') from None
+        body, _, status = result.stdout.rpartition(b'\n')
+        if status == b'401':
+            raise OpenCodeError('OpenCode 登录凭据已失效，请重新登录')
+        if status == b'403':
+            raise OpenCodeError('OpenCode 额度查询被拒绝（HTTP 403），请检查 Go 订阅或访问权限')
+        if status == b'429':
+            raise OpenCodeError('OpenCode 额度接口暂时限流，请稍后重试')
+        if result.returncode in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92, 97):
+            raise ConsoleConnectionError('OpenCode 额度连接失败，请稍后重试')
+        if result.returncode or not status.startswith(b'2'):
+            raise OpenCodeError('OpenCode Console 额度接口暂时不可用')
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise OpenCodeError('无法解析 OpenCode 额度响应') from None
+
+    return codex_routes.routed_request(codex_routes.OPENCODE_ROUTE_FILE, request, ConsoleConnectionError)
 
 
 def console_limits(timeout=8):
@@ -222,9 +248,10 @@ def console_limits(timeout=8):
     go_credential, go_status = console_credential('opencode-go')
     if go_credential is None:
         go_credential = credential
-        go_status = credential_status
     if go_credential is None:
-        return None, go_status
+        if 'unreadable' in (go_status, credential_status):
+            return None, 'unreadable'
+        return None, 'no_credentials'
     payload = {'workspace': None, 'go': None, 'budgets': []}
     error = None
     server = console_server(go_credential)
@@ -278,6 +305,55 @@ def read_stats(binary, days=7, timeout=45):
     return stats
 
 
+def local_stats(now, days=7, timeout=8):
+    """Aggregate usage from the running OpenCode service.
+
+    Newer releases expose the same statistics as `opencode stats` on the local
+    server, including per-model totals. Returns None when the service or the
+    route is unavailable so the caller can fall back to the CLI.
+    """
+    info = service_registration()
+    if info is None:
+        return None
+    start = dt.datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    start -= dt.timedelta(days=max(0, days - 1))
+    parameters = urllib.parse.urlencode({'from': int(start.timestamp() * 1000),
+                                         'to': int(now * 1000), 'tools': 'none'})
+    try:
+        payload = local_json(info, '/api/experimental/session/stats?' + parameters, timeout)
+    except (urllib.error.HTTPError, http.client.HTTPException, urllib.error.URLError,
+            OSError, ValueError):
+        return None
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or not isinstance(data.get('tokens'), dict):
+        return None
+    window = data.get('range')
+    if not isinstance(window, dict) or not number(window.get('from')):
+        data['range'] = {'from': start.timestamp() * 1000, 'to': now * 1000}
+    return data
+
+
+class ServiceStatsUnavailable(OpenCodeError):
+    """Retry the complete set of calendar windows against one CLI."""
+
+
+def remaining_time(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise OpenCodeError('OpenCode 统计查询超时')
+    return remaining
+
+
+def stats_window(binary, now, days, deadline):
+    timeout = remaining_time(deadline)
+    if binary is not None:
+        return read_stats(binary, days=days, timeout=timeout)
+    stats = local_stats(now, days=days, timeout=min(timeout, 8))
+    if stats is None:
+        raise ServiceStatsUnavailable('OpenCode 本地统计服务不可用')
+    return stats
+
+
 def token_counts(stats):
     tokens = stats.get('tokens')
     if not isinstance(tokens, dict):
@@ -293,20 +369,18 @@ def token_counts(stats):
             'tokens': int(sum(values))}
 
 
-def read_history(binary, now, timeout=45, known=None):
-    """Derive calendar-day tokens from CLI cumulative calendar-day windows.
+def read_history(binary, now, deadline, known=None):
+    """Derive calendar-day tokens from cumulative calendar-day windows.
 
     `known` carries the window already fetched so it is not queried twice.
+    Windows come from the local service when it offers statistics, otherwise
+    from `opencode stats --json`.
     """
     today = dt.datetime.fromtimestamp(now).date()
-    deadline = time.monotonic() + timeout
     previous = dict.fromkeys(('input_tokens', 'output_tokens', 'tokens'), 0)
     history = []
     for days in range(1, 8):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise OpenCodeError('OpenCode 每日统计查询超时')
-        stats = known.get(days) if known and days in known else read_stats(binary, days=days, timeout=remaining)
+        stats = known[days] if known and days in known else stats_window(binary, now, days, deadline)
         day = today - dt.timedelta(days=days - 1)
         window = stats.get('range')
         start = timestamp(window.get('from')) if isinstance(window, dict) else None
@@ -322,22 +396,26 @@ def read_history(binary, now, timeout=45, known=None):
     return list(reversed(history))
 
 
-def history_cache_path(binary):
-    path = Path(binary).resolve()
-    try:
-        stat = path.stat()
-        version = (stat.st_mtime_ns, stat.st_size)
-    except OSError:
-        version = None
-    identity = repr((str(path), version, str(Path.cwd()), time.tzname))
+def history_cache_path(binary=None):
+    if binary:
+        path = Path(binary).resolve()
+        try:
+            stat = path.stat()
+            version = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            version = None
+        identity = repr(('opencode-cli-v2', str(path), version, str(Path.cwd()), time.tzname))
+    else:
+        # The service aggregates every project, so the working directory
+        # does not change the numbers.
+        identity = repr(('opencode-service-v2', time.tzname))
     return SUPPORT / ('opencode-history-' + hashlib.sha256(identity.encode()).hexdigest()[:16] + '.json')
 
 
-def cached_history(binary, now, seven_day_stats, timeout=45, cache_file=None):
+def cached_history(binary, now, seven_day_stats, deadline, cache_file=None):
     """Refresh today's counts; reuse completed days while the seven-day total agrees."""
     cache_file = cache_file or history_cache_path(binary)
-    deadline = time.monotonic() + timeout
-    today_stats = read_stats(binary, days=1, timeout=timeout)
+    today_stats = stats_window(binary, now, 1, deadline)
     # Validate the CLI's natural-day range even when cached days are reusable.
     today = read_history_day(today_stats, now)
     start = timestamp((seven_day_stats.get('range') or {}).get('from')) if isinstance(seven_day_stats.get('range'), dict) else None
@@ -359,7 +437,7 @@ def cached_history(binary, now, seven_day_stats, timeout=45, cache_file=None):
                         for date, entry in zip(expected, history)]
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    history = read_history(binary, now, timeout=max(0, deadline-time.monotonic()), known={1: today_stats, 7: seven_day_stats})
+    history = read_history(binary, now, deadline, known={1: today_stats, 7: seven_day_stats})
     try:
         atomic_write(cache_file, json.dumps({'day': day, 'history': history}))
     except OSError:
@@ -502,21 +580,33 @@ def normalize(stats, limits, days, display, now,
     return result
 
 
+def collect_stats(cli, now, days, timeout):
+    deadline = time.monotonic() + timeout
+    binary = None  # Start with the service. All windows in one trend use this source.
+    stats = {}
+    try:
+        while True:
+            try:
+                stats = stats_window(binary, now, days, deadline)
+                seven = stats if days == 7 else stats_window(binary, now, 7, deadline)
+                history = cached_history(binary, now, seven, deadline)
+                return stats, history, None
+            except ServiceStatsUnavailable:
+                remaining_time(deadline)
+                binary = cli or find_opencode()
+    except OpenCodeError as error:
+        return stats, [], str(error)
+
+
 def query(days=7, display='remaining', timeout=45, cli=None,
           show_go=True, show_rolling=True, show_weekly=True, show_monthly=True,
           show_stats=True, show_cost=True):
     if cli:
-        binary = str(Path(cli).expanduser())
-        if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        cli = str(Path(cli).expanduser())
+        if not (os.path.isfile(cli) and os.access(cli, os.X_OK)):
             raise OpenCodeError('OpenCode CLI 路径无效')
-    else:
-        binary = find_opencode()
-    stats_error = None
-    try:
-        stats = read_stats(binary, days=days, timeout=timeout) if show_stats else {}
-    except OpenCodeError as exc:
-        stats, stats_error = {}, str(exc)
     now = time.time()
+    stats, history, stats_error = collect_stats(cli, now, days, timeout) if show_stats else ({}, [], None)
     limits = None
     limits_status = 'unavailable'
     error = None
@@ -532,6 +622,14 @@ def query(days=7, display='remaining', timeout=45, cli=None,
             error = error or str(exc)
         if console is not None:
             limits, limits_status = console, console_status
+            error = None
+        elif console_status == 'no_credentials':
+            if not cli and not stats and limits_status == 'unavailable' and error is None:
+                try:
+                    find_opencode()
+                except OpenCodeError as exc:
+                    return empty(str(exc))
+            limits_status = 'signed_out'
         else:
             limits_status = console_status
     result = normalize(stats, limits, days, display, now, show_go=show_go,
@@ -541,16 +639,10 @@ def query(days=7, display='remaining', timeout=45, cli=None,
     result['limits_status'] = limits_status
     result['error'] = error
     if result['stats'] is not None:
-        try:
-            if stats_error:
-                raise OpenCodeError(stats_error)
-            seven = stats if days == 7 else read_stats(binary, days=7, timeout=timeout)
-            result['stats']['history'] = cached_history(binary, now, seven, timeout=timeout)
-            result['stats']['today_text'] = result['stats']['history'][-1]['text']
-        except OpenCodeError as exc:
-            result['stats']['history'] = []
-            result['stats']['today_text'] = None
-            result['stats']['error'] = str(exc)
+        result['stats']['history'] = history
+        result['stats']['today_text'] = history[-1]['text'] if history else None
+        if stats_error:
+            result['stats']['error'] = stats_error
     result['queried_at'] = now
     return result
 

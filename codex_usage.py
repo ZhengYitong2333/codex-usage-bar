@@ -272,11 +272,15 @@ def ui_model(data, settings=None):
     source = data.get('quota_source', 'log')
     query_enabled = bool(data.get('query_enabled', False))
     missing_reason = '接口未提供' if source == 'api' else '当前日志未提供'
+    plan = (latest.get('limits') or {}).get('plan_type') if latest else None
+    if not isinstance(plan, str) or not plan:
+        plan = None
     mode = '剩余' if settings['display'] == 'remaining' else '已用'
     tokens = data['today']['total_tokens']
     model = {
         'title': 'Codex 待更新',
         'tooltip': 'Codex 额度',
+        'plan': plan,
         'icon_value': '—',
         'stale': False,
         'displayed_key': None,

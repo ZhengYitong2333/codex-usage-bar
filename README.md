@@ -81,9 +81,13 @@ codex app-server · stdio
 
 **额度**通过 Codex App Server 的 [`account/rateLimits/read`](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt) 主动获取，复用 Codex 的登录管理。本工具不自行读取或保存登录令牌，不创建对话，不调用模型生成任务。
 
-**OpenCode** 通过 `opencode stats --json` 读取本地统计。Go/Console 额度优先走 OpenCode 本地服务的 `/api/experimental/usage/limits`；较旧的 OpenCode 没有这个接口，此时直接调用 OpenCode Console 的 `/zen/go/v1/usage` 与 `/api/policies/current-budgets`。
+首次查询先尝试直连，连接失败时尝试代理。额度和每日用量共用最近成功的线路，重启后继续使用。距离上次选定线路满两小时后，下一次查询会重新从直连开始探测。期间遇到连接故障会立即尝试另一条可用线路；登录失效或接口限流仍显示原有提示。菜单栏可使用运行环境或 macOS 提供的 HTTPS 代理，也可使用安装时从终端 `HTTPS_PROXY` 或 `ALL_PROXY` 记录的地址。带凭据的代理地址仅在运行环境中使用。
 
-两张卡片共用统计布局：今日 tokens、更新时间、近 7 日 token 趋势及悬停明细。OpenCode 标注“本机统计”，每日用量从 CLI 的自然日累计窗口计算；费用和会话信息保留在说明中。“统计总计范围”影响合计与费用，趋势固定为近 7 日。已完成日期会缓存并用七日总量校验；常规刷新只查询七日合计和今日（30 日总计模式另查一次合计），跨日、CLI 变更或总量不一致时重算历史。关闭本地统计后不再运行 `opencode stats`。
+**OpenCode** 优先直连本地服务读取统计，服务不可用时回退到 `opencode stats --json`。Go/Console 额度优先走 OpenCode 本地服务的 `/api/experimental/usage/limits`；较旧的 OpenCode 没有这个接口，此时直接调用 OpenCode Console 的 `/zen/go/v1/usage` 与 `/api/policies/current-budgets`。
+
+两张卡片共用统计布局：今日 tokens、更新时间、近 7 日 token 趋势及悬停明细。OpenCode 标注“本机统计”，每日用量由同一数据源的自然日累计窗口计算；费用和会话信息保留在说明中。“统计总计范围”影响合计与费用，趋势固定为近 7 日。已完成日期会缓存并用七日总量校验；常规刷新只查询七日合计和今日（30 日总计模式另查一次合计），跨日、统计来源或 CLI 变更、总量不一致时重算历史。关闭本地统计后不再运行 `opencode stats`。
+
+OpenCode 的远程额度查询也会尝试直连和代理，并独立记住成功线路两小时。本地统计仍从本机获取。
 
 这两种方式都复用 OpenCode 自己的登录状态：本地服务把地址和一次性服务密码写在 `~/.local/state/opencode/service.json`，Console 请求则使用 OpenCode 存储在 `~/.local/share/opencode/opencode.db` 里的账号凭据（Go 读取 `opencode-go`，Console 读取 `opencode`）。Go Key 仅用于 Go 额度查询，不用于 Console 预算接口；查询失败会显示错误，不再误报未登录。凭据只在内存中用于填充请求头，不复制、不落盘、不打印，也不会写进本工具的配置。
 

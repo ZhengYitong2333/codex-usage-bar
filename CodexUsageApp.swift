@@ -52,6 +52,8 @@ struct UIModel: Codable, Equatable {
     }
 
     var tooltip: String
+    /// The ChatGPT plan behind the quota, e.g. "pro"; absent for log-only data.
+    var plan: String?
     var iconValue: String
     var stale: Bool
     var displayedKey: String?
@@ -782,8 +784,17 @@ struct PopoverView: View {
     }
 
     private var header: some View {
-        HStack {
+        HStack(spacing: 6) {
             Text("Codex 额度").font(.system(size: 13.5, weight: .semibold))
+            if let plan = store.model?.plan, !plan.isEmpty {
+                Text(plan.uppercased())
+                    .font(.system(size: 8.5, weight: .bold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .foregroundStyle(.secondary)
+                    .help("ChatGPT 套餐：\(plan)")
+            }
             Spacer()
             Button { store.refresh() } label: {
                 Group {

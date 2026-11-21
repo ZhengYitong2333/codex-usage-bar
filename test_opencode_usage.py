@@ -1,14 +1,26 @@
 import datetime as dt
-import http.client
+import os
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 import json
 import sqlite3
 import tempfile
 import unittest
-import urllib.error
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import codex_routes
 import opencode_usage
+
+
+class LocalServiceOff:
+    """These tests exercise the CLI path; keep the local service out of them."""
+    def setUp(self):
+        patcher = patch.object(opencode_usage, 'local_stats', return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
 
 class OpenCodeUsageTests(unittest.TestCase):
@@ -68,7 +80,7 @@ class OpenCodeUsageTests(unittest.TestCase):
         self.assertEqual(model['reason'], '未找到 OpenCode CLI')
 
 
-class ConsoleFallbackTests(unittest.TestCase):
+class ConsoleFallbackTests(LocalServiceOff, unittest.TestCase):
     def test_console_go_payload_becomes_meters(self):
         payload = {'workspace': {'id': 'org-1', 'name': 'Team', 'usageURL': 'https://opencode.ai/console/org-1/activity/overview'},
                    'go': {'rolling': {'percent': 30, 'status': 'ok', 'resetsAt': 1_800_003_600_000},
@@ -146,10 +158,10 @@ class OpenCodeLoginTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[0].args[1], go)
         self.assertEqual(request.call_args_list[1].args[1], console)
 
-    def test_no_credentials_is_signed_out(self):
+    def test_no_credentials_is_distinct_from_expired_login(self):
         with patch.object(opencode_usage, 'console_credential', return_value=(None, 'signed_out')), \
              patch.object(opencode_usage, 'console_request') as request:
-            self.assertEqual(opencode_usage.console_limits(), (None, 'signed_out'))
+            self.assertEqual(opencode_usage.console_limits(), (None, 'no_credentials'))
         request.assert_not_called()
 
     def test_credentials_without_usage_are_not_signed_out(self):
@@ -157,24 +169,35 @@ class OpenCodeLoginTests(unittest.TestCase):
              patch.object(opencode_usage, 'console_request', return_value={}):
             self.assertEqual(opencode_usage.console_limits(), (None, 'unavailable'))
 
-    def test_console_request_identifies_app_and_keeps_credentials_in_headers(self):
-        with patch.object(opencode_usage.urllib.request, 'urlopen') as urlopen:
-            response = urlopen.return_value.__enter__.return_value
-            response.read.return_value = b'{"usage": {}}'
-            opencode_usage.console_request('https://opencode.ai/zen/go/v1/usage',
-                                           {'token': 'test-key'})
-        request = urlopen.call_args.args[0]
-        self.assertEqual(request.get_header('User-agent'), 'CodexUsageBar/1.0')
-        self.assertEqual(request.get_header('Authorization'), 'Bearer test-key')
-        self.assertNotIn('test-key', request.full_url)
+    def test_remote_route_retries_and_reuses_without_exposing_credentials(self):
+        offline = subprocess.CompletedProcess([], 28, b'\n000')
+        success = subprocess.CompletedProcess([], 0, b'{"usage": {}}\n200')
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(codex_routes, 'OPENCODE_ROUTE_FILE', Path(folder) / 'route'), \
+             patch.object(codex_routes, 'proxy_settings', return_value=('http://localhost:8080', '')), \
+             patch.object(opencode_usage.subprocess, 'run', side_effect=[offline, success, success]) as run:
+            for _ in range(2):
+                data = opencode_usage.console_request('https://opencode.ai/zen/go/v1/usage',
+                                                       {'token': 'test-key', 'org_id': 'test-org'})
+                self.assertEqual(data, {'usage': {}})
+            self.assertEqual([call.kwargs['env'].get('HTTPS_PROXY') for call in run.call_args_list],
+                             [None, 'http://localhost:8080', 'http://localhost:8080'])
+            for call in run.call_args_list:
+                self.assertIn('CodexUsageBar/1.0', call.args[0])
+                self.assertNotIn('test-key', ' '.join(call.args[0]))
+                self.assertIn(b'Authorization: Bearer test-key\n', call.kwargs['input'])
+                self.assertIn(b'x-org-id: test-org\n', call.kwargs['input'])
+            self.assertEqual(codex_routes.cached_route(codex_routes.OPENCODE_ROUTE_FILE), 'proxy')
 
-    def test_http_errors_are_not_reported_as_missing_login(self):
-        for code in (401, 403, 503):
+    def test_http_errors_do_not_switch_routes(self):
+        for code, message in [(401, '登录凭据已失效'), (403, '403'), (429, '限流'), (503, '暂时不可用')]:
             with self.subTest(code=code), \
-                 patch.object(opencode_usage.urllib.request, 'urlopen',
-                              side_effect=urllib.error.HTTPError('https://opencode.ai', code, '', {}, None)):
-                with self.assertRaises(opencode_usage.OpenCodeError):
+                 patch.object(codex_routes, 'proxy_settings', return_value=('http://localhost:8080', '')), \
+                 patch.object(opencode_usage.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                     [], 0, f'{{}}\n{code}'.encode())) as run:
+                with self.assertRaisesRegex(opencode_usage.OpenCodeError, message):
                     opencode_usage.console_request('https://opencode.ai/zen/go/v1/usage', {'token': 'test'})
+                run.assert_called_once()
 
     def test_local_signed_out_can_fall_back_to_go_key(self):
         limits = {'go': {'rolling': {'percent': 25}}}
@@ -197,7 +220,7 @@ class OpenCodeLoginTests(unittest.TestCase):
         self.assertEqual(result['error'], 'HTTP 403')
 
 
-class OpenCodeHistoryTests(unittest.TestCase):
+class OpenCodeHistoryTests(LocalServiceOff, unittest.TestCase):
     now = dt.datetime(2026, 1, 3, 12).timestamp()
 
     def snapshot(self, days, input_tokens=0, output_tokens=0, cache=0):
@@ -210,7 +233,7 @@ class OpenCodeHistoryTests(unittest.TestCase):
         def stats(binary, days, timeout):
             return self.snapshot(days, days * 100, days * 20, days * 50)
         with patch.object(opencode_usage, 'read_stats', side_effect=stats) as read:
-            history = opencode_usage.read_history('/test/opencode', self.now)
+            history = opencode_usage.read_history('/test/opencode', self.now, time.monotonic() + 45)
         self.assertEqual(read.call_count, 7)
         self.assertEqual([day['date'] for day in history],
                          ['12-28', '12-29', '12-30', '12-31', '01-01', '01-02', '01-03'])
@@ -222,7 +245,7 @@ class OpenCodeHistoryTests(unittest.TestCase):
     def test_empty_usage_has_seven_zero_days(self):
         with patch.object(opencode_usage, 'read_stats',
                           side_effect=lambda binary, days, timeout: self.snapshot(days)):
-            history = opencode_usage.read_history('/test/opencode', self.now)
+            history = opencode_usage.read_history('/test/opencode', self.now, time.monotonic() + 45)
         self.assertEqual(len(history), 7)
         self.assertTrue(all(day['tokens'] == 0 for day in history))
 
@@ -230,7 +253,7 @@ class OpenCodeHistoryTests(unittest.TestCase):
         for stats in ({}, self.snapshot(2)):
             with self.subTest(stats=stats), patch.object(opencode_usage, 'read_stats', return_value=stats):
                 with self.assertRaises(opencode_usage.OpenCodeError):
-                    opencode_usage.read_history('/test/opencode', self.now)
+                    opencode_usage.read_history('/test/opencode', self.now, time.monotonic() + 45)
 
     def test_invalid_tokens_are_rejected(self):
         for tokens in (None, {'input': '10'}, {'input': -5}, {'cache': 'bad'}):
@@ -240,7 +263,7 @@ class OpenCodeHistoryTests(unittest.TestCase):
     def test_total_timeout_applies_to_whole_history(self):
         with patch.object(opencode_usage, 'read_stats') as read:
             with self.assertRaises(opencode_usage.OpenCodeError):
-                opencode_usage.read_history('/test/opencode', self.now, timeout=0)
+                opencode_usage.read_history('/test/opencode', self.now, deadline=time.monotonic())
         read.assert_not_called()
 
     def test_query_daily_failure_preserves_go_quota(self):
@@ -275,10 +298,10 @@ if __name__ == '__main__':
     unittest.main()
 
 
-class OpenCodeResilienceTests(unittest.TestCase):
+class OpenCodeResilienceTests(LocalServiceOff, unittest.TestCase):
     def test_truncated_response_does_not_escape(self):
-        with patch.object(opencode_usage.urllib.request, 'urlopen',
-                          side_effect=http.client.IncompleteRead(b'{"usage"')):
+        with patch.object(opencode_usage.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 18, b'{"usage"\n200')):
             with self.assertRaises(opencode_usage.OpenCodeError):
                 opencode_usage.console_request('https://opencode.ai/zen/go/v1/usage', {'token': 'x'})
 
@@ -311,14 +334,45 @@ class OpenCodeResilienceTests(unittest.TestCase):
         midnight7 = dt.datetime.combine(day7, dt.time()).timestamp()
         known = {7: {'tokens': {'input': 70}, 'range': {'from': midnight7 * 1000}}}
         with patch.object(opencode_usage, 'read_stats', side_effect=fake_read):
-            history = opencode_usage.read_history('/test/opencode', now=now, known=known)
+            history = opencode_usage.read_history('/test/opencode', now=now, deadline=time.monotonic() + 45, known=known)
         self.assertNotIn(7, calls)
         self.assertEqual(len(history), 7)
 
 
-class OpenCodeCacheTests(unittest.TestCase):
+class OpenCodeCacheTests(LocalServiceOff, unittest.TestCase):
     now = OpenCodeHistoryTests.now
     snapshot = OpenCodeHistoryTests.snapshot
+
+    def test_auto_detected_clis_with_equal_totals_have_separate_histories(self):
+        values = {'cli-a': [1, 2, 3, 4, 5, 6, 7], 'cli-b': [1, 6, 3, 4, 5, 2, 7]}
+
+        def window(binary, days, timeout):
+            return self.snapshot(days, input_tokens=sum(values[binary][:days]))
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(opencode_usage, 'SUPPORT', Path(folder)), \
+             patch.object(opencode_usage, 'read_stats', side_effect=window):
+            for cli, expected in values.items():
+                with patch.object(opencode_usage, 'find_opencode', return_value=cli):
+                    _, history, error = opencode_usage.collect_stats(None, self.now, 7, 45)
+                self.assertIsNone(error)
+                self.assertEqual([d['tokens'] for d in history], list(reversed(expected)))
+
+    def test_service_failure_restarts_all_windows_on_cli(self):
+        def service(now, days, timeout):
+            return None if days == 3 else self.snapshot(days, input_tokens=days * 100)
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(opencode_usage, 'SUPPORT', Path(folder)), \
+             patch.object(opencode_usage, 'local_stats', side_effect=service), \
+             patch.object(opencode_usage, 'read_stats', side_effect=lambda binary, days, timeout:
+                          self.snapshot(days, input_tokens=days * 2)) as read:
+            stats, history, error = opencode_usage.collect_stats('/test/cli', self.now, 7, 45)
+            self.assertIsNone(error)
+            self.assertEqual(stats['tokens']['input'], 14)
+            self.assertEqual([d['tokens'] for d in history], [2] * 7)
+            self.assertEqual(sorted(c.kwargs['days'] for c in read.call_args_list), list(range(1, 8)))
+            self.assertFalse(opencode_usage.history_cache_path(None).exists())
 
     def test_warm_history_only_reads_today_and_updates_it(self):
         calls = []
@@ -328,11 +382,11 @@ class OpenCodeCacheTests(unittest.TestCase):
             return self.snapshot(days, input_tokens=days * 100 + current[0])
         with tempfile.TemporaryDirectory() as folder, patch.object(opencode_usage, 'read_stats', side_effect=read):
             cache = Path(folder) / 'history.json'
-            first = opencode_usage.cached_history('/test/opencode', self.now, read('', 7), cache_file=cache)
+            first = opencode_usage.cached_history('/test/opencode', self.now, read('', 7), deadline=time.monotonic() + 45, cache_file=cache)
             self.assertEqual(len(calls), 7)
             calls.clear()
             current[0] = 25
-            second = opencode_usage.cached_history('/test/opencode', self.now, read('', 7), cache_file=cache)
+            second = opencode_usage.cached_history('/test/opencode', self.now, read('', 7), deadline=time.monotonic() + 45, cache_file=cache)
             self.assertEqual(calls, [7, 1])
             self.assertEqual(second[:-1], first[:-1])
             self.assertEqual(second[-1]['tokens'], first[-1]['tokens'] + 25)
@@ -346,10 +400,10 @@ class OpenCodeCacheTests(unittest.TestCase):
             return self.snapshot(days, input_tokens=days * 100 + (50 if changed[0] and days >= 3 else 0))
         with tempfile.TemporaryDirectory() as folder, patch.object(opencode_usage, 'read_stats', side_effect=read):
             cache = Path(folder) / 'history.json'
-            opencode_usage.cached_history('/test/opencode', self.now, read('', 7), cache_file=cache)
+            opencode_usage.cached_history('/test/opencode', self.now, read('', 7), deadline=time.monotonic() + 45, cache_file=cache)
             calls.clear()
             changed[0] = True
-            history = opencode_usage.cached_history('/test/opencode', self.now, read('', 7), cache_file=cache)
+            history = opencode_usage.cached_history('/test/opencode', self.now, read('', 7), deadline=time.monotonic() + 45, cache_file=cache)
             self.assertEqual(len(calls), 7)
             self.assertEqual(history[-3]['tokens'], 150)
 
@@ -359,7 +413,7 @@ class OpenCodeCacheTests(unittest.TestCase):
             cache = Path(folder) / 'history.json'
             for content in ('{bad', '{}', '{"day":"yesterday","history":[]}'):
                 cache.write_text(content)
-                history = opencode_usage.cached_history('/test/opencode', self.now, self.snapshot(7, 70), cache_file=cache)
+                history = opencode_usage.cached_history('/test/opencode', self.now, self.snapshot(7, 70), deadline=time.monotonic() + 45, cache_file=cache)
                 self.assertEqual(len(history), 7)
                 self.assertEqual(read.call_count, 6)
                 read.reset_mock()
@@ -403,9 +457,155 @@ class OpenCodeCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(opencode_usage, 'read_stats',
                 side_effect=lambda binary, days, timeout: self.snapshot(days, days * 10)) as read:
             cache = Path(folder) / 'history.json'
-            opencode_usage.cached_history('/test/opencode', self.now, self.snapshot(7, 70), cache_file=cache)
+            opencode_usage.cached_history('/test/opencode', self.now, self.snapshot(7, 70), deadline=time.monotonic() + 45, cache_file=cache)
             self.now += 86400
             read.reset_mock()
-            history = opencode_usage.cached_history('/test/opencode', self.now, self.snapshot(7, 70), cache_file=cache)
+            history = opencode_usage.cached_history('/test/opencode', self.now, self.snapshot(7, 70), deadline=time.monotonic() + 45, cache_file=cache)
             self.assertEqual(read.call_count, 6)
             self.assertEqual(history[-1]['date'], '01-04')
+
+
+class LocalServiceStatsTests(unittest.TestCase):
+    now = dt.datetime(2026, 1, 3, 12).timestamp()
+
+    def snapshot(self, days):
+        day = dt.datetime.fromtimestamp(self.now).date() - dt.timedelta(days=days - 1)
+        return {'range': {'from': dt.datetime.combine(day, dt.time()).timestamp() * 1000},
+                'tokens': {'input': days * 10, 'output': 0, 'reasoning': 0,
+                           'cache': {'read': 0, 'write': 0}},
+                'sessions': 2}
+
+    def test_local_apis_use_the_service_directly_with_proxy_configured(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.server.paths.append(self.path.split('?')[0])
+                self.send_response(200 if self.headers.get('Authorization') else 401)
+                self.end_headers()
+                self.wfile.write(b'{"data":{"tokens":{}}}')
+
+            def log_message(self, *args):
+                pass
+
+        def start_server():
+            server = HTTPServer(('127.0.0.1', 0), Handler)
+            server.paths = []
+            thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            return server
+
+        local, proxy = start_server(), start_server()
+        registration = {'url': f'http://127.0.0.1:{local.server_port}', 'password': 'fixture'}
+        with patch.dict(os.environ, {'HTTP_PROXY': f'http://127.0.0.1:{proxy.server_port}',
+                                     'NO_PROXY': ''}, clear=True), \
+             patch.object(opencode_usage, 'service_registration', return_value=registration):
+            self.assertEqual(opencode_usage.usage_limits()[1], 'ok')
+            self.assertIsNotNone(opencode_usage.local_stats(self.now))
+        self.assertEqual(local.paths, ['/api/experimental/usage/limits', '/api/experimental/session/stats'])
+        self.assertEqual(proxy.paths, [])
+
+    def test_install_state_with_and_without_statistics(self):
+        for show_stats in (True, False):
+            for installed in (True, False):
+                with self.subTest(show_stats=show_stats, installed=installed), \
+                     patch.object(opencode_usage, 'service_registration', return_value=None), \
+                     patch.object(opencode_usage, 'console_credential', return_value=(None, 'signed_out')), \
+                     patch.object(opencode_usage, 'read_stats', side_effect=opencode_usage.OpenCodeError('统计失败')), \
+                     patch.object(opencode_usage, 'find_opencode', return_value='/test/opencode',
+                                  side_effect=None if installed else opencode_usage.OpenCodeError('未找到 OpenCode CLI')):
+                    result = opencode_usage.query(show_stats=show_stats)
+                    self.assertEqual(result['available'], installed)
+                    if installed:
+                        self.assertEqual(result['limits_status'], 'signed_out')
+                    else:
+                        self.assertEqual(result['reason'], '未找到 OpenCode CLI')
+
+    def test_remote_only_quota_stays_visible(self):
+        with patch.object(opencode_usage, 'service_registration', return_value=None), \
+             patch.object(opencode_usage, 'find_opencode', side_effect=opencode_usage.OpenCodeError('未找到 OpenCode CLI')), \
+             patch.object(opencode_usage, 'console_limits', return_value=({'go': {'weekly': {'percent': 20}}}, 'ok')):
+            for show_stats in (True, False):
+                result = opencode_usage.query(show_stats=show_stats)
+                self.assertTrue(result['available'])
+                self.assertEqual(result['go_meters'][0]['remaining'], 80)
+
+    def test_local_stats_requests_the_calendar_window(self):
+        payload = {'data': {'range': {'from': 1, 'to': 2},
+                            'tokens': {'input': 3, 'output': 0, 'reasoning': 0,
+                                       'cache': {'read': 0, 'write': 0}},
+                            'sessions': 2}}
+        with patch.object(opencode_usage, 'service_registration',
+                          return_value={'url': 'http://127.0.0.1:65535',
+                                        'password': 'local-password'}), \
+             patch.object(opencode_usage.LOCAL_OPENER, 'open') as urlopen:
+            response = urlopen.return_value.__enter__.return_value
+            response.read.return_value = json.dumps(payload).encode()
+            stats = opencode_usage.local_stats(self.now)
+        self.assertEqual(stats['tokens']['input'], 3)
+        request = urlopen.call_args.args[0]
+        start = dt.datetime.fromtimestamp(self.now).replace(hour=0, minute=0, second=0, microsecond=0)
+        start -= dt.timedelta(days=6)
+        self.assertIn('from=%d' % int(start.timestamp() * 1000), request.full_url)
+        self.assertIn('tools=none', request.full_url)
+        self.assertTrue(request.get_header('Authorization', '').startswith('Basic '))
+
+    def test_local_stats_ignores_unusable_payloads(self):
+        for payload in ({}, {'data': {}}, {'data': {'tokens': 'bad'}}, []):
+            with self.subTest(payload=payload), \
+                 patch.object(opencode_usage, 'service_registration',
+                              return_value={'url': 'http://127.0.0.1:65535'}), \
+                 patch.object(opencode_usage.LOCAL_OPENER, 'open') as urlopen:
+                response = urlopen.return_value.__enter__.return_value
+                response.read.return_value = json.dumps(payload).encode()
+                self.assertIsNone(opencode_usage.local_stats(self.now))
+        with patch.object(opencode_usage, 'service_registration', return_value=None):
+            self.assertIsNone(opencode_usage.local_stats(self.now))
+
+    def test_service_fallback_shares_the_deadline(self):
+        for elapsed in (1.5, 2):
+            clock = [100.0]
+
+            def slow_service(*args, **kwargs):
+                self.assertEqual(kwargs['timeout'], 2)
+                clock[0] += elapsed
+                return None
+
+            with self.subTest(elapsed=elapsed), \
+                 patch.object(opencode_usage.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 patch.object(opencode_usage, 'local_stats', side_effect=slow_service), \
+                 patch.object(opencode_usage, 'read_stats', return_value=self.snapshot(7)) as read, \
+                 patch.object(opencode_usage, 'cached_history', return_value=[]):
+                _, _, error = opencode_usage.collect_stats('/test/opencode', self.now, 7, 2)
+                if elapsed == 2:
+                    read.assert_not_called()
+                    self.assertIn('超时', error)
+                else:
+                    read.assert_called_once_with('/test/opencode', days=7, timeout=0.5)
+                    self.assertIsNone(error)
+
+    def test_query_uses_the_service_without_a_cli(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(opencode_usage, 'find_opencode') as find, \
+             patch.object(opencode_usage, 'local_stats',
+                          side_effect=lambda now, days=7, timeout=8: self.snapshot(days)), \
+             patch.object(opencode_usage, 'history_cache_path',
+                          return_value=Path(folder) / 'history.json'), \
+             patch.object(opencode_usage.time, 'time', return_value=self.now), \
+             patch.object(opencode_usage, 'usage_limits', return_value=({}, 'ok')):
+            result = opencode_usage.query(days=7)
+        find.assert_not_called()
+        self.assertTrue(result['available'])
+        self.assertEqual(result['stats']['sessions'], 2)
+        self.assertEqual(result['stats']['total'], 70)
+        self.assertEqual([day['tokens'] for day in result['stats']['history']], [10] * 7)
+
+    def test_query_reports_a_missing_cli_when_the_service_is_absent(self):
+        with patch.object(opencode_usage, 'local_stats', return_value=None), \
+             patch.object(opencode_usage, 'find_opencode',
+                          side_effect=opencode_usage.OpenCodeError('未找到 OpenCode CLI')), \
+             patch.object(opencode_usage, 'usage_limits', return_value=({}, 'ok')):
+            result = opencode_usage.query()
+        self.assertEqual(result['stats']['error'], '未找到 OpenCode CLI')
+        self.assertEqual(result['stats']['history'], [])
