@@ -2,12 +2,13 @@ import SwiftUI
 import AppKit
 
 enum SettingsSource: String, CaseIterable {
-    case codex = "Codex", openCode = "OpenCode", deepSeek = "DeepSeek"
+    case codex = "Codex", openCode = "OpenCode", deepSeek = "DeepSeek", claude = "Claude"
 
     var icon: String {
         switch self {
         case .codex: return "terminal"
         case .openCode: return "curlybraces"
+        case .claude: return "sparkle"
         case .deepSeek: return "creditcard"
         }
     }
@@ -16,7 +17,8 @@ enum SettingsSource: String, CaseIterable {
         switch self {
         case .codex: return "账户额度与每日用量"
         case .openCode: return "Go 额度与本机统计"
-        case .deepSeek: return "官方账户余额"
+        case .claude: return "Claude Code 订阅额度"
+        case .deepSeek: return "开放平台账户"
         }
     }
 
@@ -24,18 +26,33 @@ enum SettingsSource: String, CaseIterable {
         switch self {
         case .codex: return \.show_codex
         case .openCode: return \.show_opencode
+        case .claude: return \.show_claude
         case .deepSeek: return \.show_deepseek
         }
     }
 }
 
+enum SourcePane: String, CaseIterable {
+    case account = "账户与数据"
+    case display = "显示"
+}
+
 @MainActor final class SettingsStore: ObservableObject {
-    @Published var selectedTab = CommandLine.arguments.contains("--appearance") ? "appearance" : "sources"
+    @Published var sourcePane = SourcePane.account
+    @Published var hoveredPage: String?
+    @Published var selectedTab = CommandLine.arguments.contains("--appearance") ? "appearance" : SettingsSource.codex.rawValue
     @Published var catalog: [MenuBarMetric] = []
-    @Published var draft = Preferences()
+    @Published var draft = Preferences() {
+        didSet {
+            guard settingsLoaded, draft != oldValue else { return }
+            message = ""
+            failed = false
+        }
+    }
     @Published var saved = Preferences()
     @Published var busy = false
     @Published private(set) var availableWindows: Set<String> = ["primary", "secondary"]
+    @Published private(set) var probingAvailability = false
     @Published private(set) var availabilityKnown = false
     @Published var message = ""
     @Published var failed = false
@@ -49,6 +66,7 @@ enum SettingsSource: String, CaseIterable {
             catalog = payload.metrics
             saved = draft
             settingsLoaded = true
+            selectVisiblePage()
         } catch {
             message = "无法读取设置，请检查本机安装后重新打开。"
             failed = true
@@ -62,6 +80,16 @@ enum SettingsSource: String, CaseIterable {
         }
         #endif
 
+    }
+
+    var sources: [SettingsSource] {
+        SettingsSource.allCases.filter { draft[keyPath: $0.visibility] }
+    }
+
+    func selectVisiblePage() {
+        if let current = SettingsSource(rawValue: selectedTab), !sources.contains(current) {
+            selectedTab = sources.first?.rawValue ?? "general"
+        }
     }
 
     func restoreDefaults() {
@@ -87,6 +115,7 @@ enum SettingsSource: String, CaseIterable {
     var windowPickedDuringProbe = false
 
     func refreshAvailability() async {
+        probingAvailability = true
         let script = support.appendingPathComponent("codex_usage.py").path
         let result: Set<String>? = await Task.detached {
             do {
@@ -95,7 +124,9 @@ enum SettingsSource: String, CaseIterable {
                 return Set(values.compactMap { $0.value ? $0.key : nil })
             } catch { return nil }
         }.value
-        guard !Task.isCancelled, let result else { return }
+        guard !Task.isCancelled else { return }
+        probingAvailability = false
+        guard let result else { return }
         availabilityKnown = true
         availableWindows = result
         guard settingsLoaded, !result.isEmpty, !result.contains(draft.window) else { return }
@@ -116,7 +147,7 @@ enum SettingsSource: String, CaseIterable {
     }
 
     func save() {
-        guard settingsLoaded else { return }
+        guard settingsLoaded, !busy, draft != saved else { return }
         let proposed = draft
         let changes: Data
         do {
@@ -169,7 +200,7 @@ struct SettingsView: View {
     @StateObject private var store = SettingsStore()
     @StateObject private var deepSeek = DeepSeekStore()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var sources: [SettingsSource] { SettingsSource.allCases.filter { store.draft[keyPath: $0.visibility] } }
+    private var hasEdits: Bool { store.draft != store.saved }
     private var source: SettingsSource? { SettingsSource(rawValue: store.selectedTab) }
     private var title: String {
         switch store.selectedTab {
@@ -182,123 +213,189 @@ struct SettingsView: View {
         store.draft.weight == "semibold" ? .semibold : store.draft.weight == "medium" ? .medium : .regular
     }
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                if store.selectedTab != "sources" {
-                    Button { store.selectedTab = "sources" } label: {
-                        Image(systemName: "chevron.backward").frame(width: 24, height: 26)
-                    }
-                    .buttonStyle(.plain).accessibilityLabel("返回数据源")
-                }
-                Text(title).font(.system(size: 20, weight: .semibold))
-                Spacer()
-                if store.selectedTab == "sources" {
-                    Menu {
-                        ForEach(SettingsSource.allCases, id: \.self) { item in
-                            let added = sources.contains(item)
-                            Button {
-                                store.draft[keyPath: item.visibility] = true
-                                store.selectedTab = item.rawValue
-                            } label: {
-                                Label(added ? "\(item.rawValue)（已添加）" : item.rawValue,
-                                      systemImage: added ? "checkmark" : item.icon)
-                            }
-                            .disabled(added)
-                        }
-                    } label: { Image(systemName: "plus").frame(width: 25, height: 25) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                    .fixedSize().background(Circle().fill(Color.primary.opacity(0.065)))
-                    .accessibilityLabel("添加数据源").help("添加数据源")
-                } else if let source {
-                    Button("移除数据源") {
-                        store.draft[keyPath: source.visibility] = false
-                        store.selectedTab = "sources"
-                    }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
-                    .disabled(sources.count <= 1).help(sources.count <= 1 ? "至少保留一个数据源" : "从菜单弹窗移除")
-                }
-            }
-            .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 16)
-            .disabled(store.busy || !store.settingsLoaded)
-
-            Group {
-                switch store.selectedTab {
-                case SettingsSource.codex.rawValue: codexSettings.task { await store.refreshAvailability() }
-                case SettingsSource.openCode.rawValue: openCodeSettings
-                case SettingsSource.deepSeek.rawValue:
-                    VStack {
-                        DeepSeekCard(store: deepSeek) { Text($0).font(.headline) }
-                            .padding(.horizontal, 24)
-                        Spacer()
-                    }
-                    .onAppear { deepSeek.refresh(enabled: true) }
-                    .onDisappear { deepSeek.refresh(enabled: false) }
-                case "general": generalSettings
-                case "appearance": appearanceSettings
-                default: sourceList
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .id(store.selectedTab)
-            .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 5)))
-            .disabled(store.busy || !store.settingsLoaded)
-            Divider()
-            VStack(spacing: 8) {
-                if !store.message.isEmpty {
-                    Text(store.message).font(.caption).foregroundStyle(store.failed ? Color.red : Color.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack {
-                    Button("恢复默认") { store.restoreDefaults(); store.selectedTab = "sources" }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("撤销更改") { store.draft = store.saved; store.selectedTab = "sources" }
-                        .disabled(store.draft == store.saved)
-                    Button("保存并应用") { store.save() }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(store.draft == store.saved)
-                }
-            }
-            .controlSize(.small).padding(.horizontal, 22).padding(.vertical, 14)
-            .disabled(store.busy || !store.settingsLoaded)
-        }
-        .frame(width: 452, height: 470)
-        .background(.regularMaterial)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.selectedTab)
-        .onChange(of: store.draft) { _ in store.message = ""; store.failed = false }
-    }
-
-    private var sourceList: some View {
-        ScrollView {
+        HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(sources, id: \.self) { item in
-                    navigationRow(item.rawValue, icon: item.icon, subtitle: item.subtitle, page: item.rawValue)
-                    if item != sources.last { Divider().padding(.leading, 48) }
+                HStack {
+                    Text("数据源").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    Spacer()
+                    addSourceControl
                 }
-                Divider().padding(.vertical, 12)
-                navigationRow("通用", icon: "slider.horizontal.3", page: "general")
-                navigationRow("菜单栏外观", icon: "menubar.rectangle", page: "appearance")
-            }.padding(.horizontal, 20)
+                .frame(height: 32)
+                .padding(.leading, 18).padding(.trailing, 10)
+                .padding(.top, 10)
+
+                List(selection: Binding<String?>(
+                    get: { store.selectedTab },
+                    set: { if let page = $0 { store.selectedTab = page } }
+                )) {
+                    ForEach(store.sources, id: \.self) { item in
+                        sidebarRow(item.rawValue, icon: item.icon, page: item.rawValue)
+                    }
+                    Section("偏好设置") {
+                        sidebarRow("通用", icon: "slider.horizontal.3", page: "general")
+                        sidebarRow("菜单栏外观", icon: "menubar.rectangle", page: "appearance")
+                    }
+                }
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+
+                Button { store.restoreDefaults() } label: { Label("恢复默认", systemImage: "arrow.counterclockwise") }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .padding(16)
+            }
+            .frame(width: 160)
+            .background(.regularMaterial)
+
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).font(.title2.weight(.semibold))
+                        if let source { Text(source.subtitle).font(.subheadline).foregroundStyle(.secondary) }
+                    }
+                    Spacer()
+                    if let source, store.sources.count > 1 {
+                        Button {
+                            store.draft[keyPath: source.visibility] = false
+                            store.selectVisiblePage()
+                        } label: { Image(systemName: "minus.circle").frame(width: 26, height: 26) }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary)
+                        .accessibilityLabel("移除数据源").help("移除 " + source.rawValue)
+                    }
+                }
+                .padding(.horizontal, 20).frame(height: 64)
+                if source != nil {
+                    Picker("设置分栏", selection: $store.sourcePane) {
+                        ForEach(SourcePane.allCases, id: \.self) { pane in
+                            Text(pane.rawValue).tag(pane)
+                        }
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    .padding(.horizontal, 20).padding(.bottom, 4)
+                }
+                detail
+                    .scrollContentBackground(.hidden)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .id(store.selectedTab + store.sourcePane.rawValue)
+                    .transition(reduceMotion ? .identity : .asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 4)), removal: .identity))
+                    .clipped()
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: store.selectedTab + store.sourcePane.rawValue)
+
+                if hasEdits || !store.message.isEmpty {
+                    Divider()
+                    HStack(spacing: 10) {
+                        Text(store.message.isEmpty ? "有未保存的更改" : store.message)
+                            .font(.caption)
+                            .foregroundStyle(store.failed ? Color.red : Color.secondary)
+                        Spacer(minLength: 0)
+                        if hasEdits {
+                            Button("撤销更改") { store.draft = store.saved }
+                            Button("保存并应用") { store.save() }
+                                .buttonStyle(.borderedProminent)
+                                .keyboardShortcut("s", modifiers: .command)
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                }
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .disabled(store.busy || !store.settingsLoaded)
+        .frame(minWidth: 590, idealWidth: 640, maxWidth: 900, minHeight: 370, idealHeight: 500, maxHeight: 850)
+        .task(id: store.selectedTab) {
+            if source == .codex { await store.refreshAvailability() }
+        }
+        .onChange(of: store.sources) { _ in store.selectVisiblePage() }
+    }
+
+    private func sidebarRow(_ label: String, icon: String, page: String) -> some View {
+        Label(label, systemImage: icon)
+            .frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.primary.opacity(store.hoveredPage == page && store.selectedTab != page ? 0.055 : 0))
+                    .padding(.horizontal, -5)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: store.hoveredPage)
+            }
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { store.hoveredPage = page }
+                else if store.hoveredPage == page { store.hoveredPage = nil }
+            }
+            .tag(page)
+    }
+
+    private func addSource(_ item: SettingsSource) {
+        store.draft[keyPath: item.visibility] = true
+        store.selectedTab = item.rawValue
+    }
+
+    private var addSourceControl: some View {
+        Menu {
+            ForEach(SettingsSource.allCases, id: \.self) { item in
+                let added = store.draft[keyPath: item.visibility]
+                Button { addSource(item) } label: {
+                    Label(added ? "\(item.rawValue)（已添加）" : item.rawValue,
+                          systemImage: added ? "checkmark" : item.icon)
+                }
+                .disabled(added)
+            }
+        } label: { addIcon }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("添加数据源").help("添加数据源")
+    }
+
+    private var addIcon: some View {
+        Image(systemName: "plus.circle").frame(width: 26, height: 26).contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var detail: some View {
+        if let source {
+            Form {
+                if store.sourcePane == .account {
+                    switch source {
+                    case .codex:
+                        Section("账户") {
+                            LabeledContent("可用额度窗口", value: availableQuotaText)
+                            Link("打开 Codex 官方用量页面", destination: URL(string: "https://chatgpt.com/codex/settings/usage")!)
+                        }
+                    case .openCode:
+                        Section("OpenCode CLI") {
+                            TextField("CLI 路径", text: $store.draft.opencode_cli, prompt: Text("留空自动探测"))
+                            Text("自动查找 PATH、nvm、Homebrew 等位置的 opencode。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Link("打开 OpenCode 控制台", destination: URL(string: "https://opencode.ai/console")!)
+                        }
+                    case .claude: ClaudeAccountSettings(display: store.draft.claude_display)
+                    case .deepSeek:
+                        DeepSeekAccountSettings(store: deepSeek)
+                            .onAppear { deepSeek.refresh(enabled: true) }
+                            .onDisappear { deepSeek.refresh(enabled: false) }
+                    }
+                } else {
+                    switch source {
+                    case .codex: codexDisplaySettings
+                    case .openCode: openCodeDisplaySettings
+                    case .claude:
+                        Section("弹窗显示") { PercentagePicker(display: $store.draft.claude_display) }
+                    case .deepSeek:
+                        Section("弹窗显示") { Toggle("显示充值与赠送明细", isOn: $store.draft.deepseek_show_breakdown) }
+                    }
+                }
+            }.formStyle(.grouped)
+        } else if store.selectedTab == "appearance" {
+            appearanceSettings
+        } else {
+            generalSettings
         }
     }
 
-    private func navigationRow(_ name: String, icon: String, subtitle: String? = nil, page: String) -> some View {
-        Button { store.selectedTab = page } label: {
-            HStack(spacing: 12) {
-                Image(systemName: icon).font(.system(size: 15, weight: .medium))
-                    .frame(width: 32, height: 32)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.055)))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(name).font(.system(size: 13, weight: .medium))
-                    if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
-                }
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 4).padding(.vertical, subtitle == nil ? 6 : 10)
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+    private var availableQuotaText: String {
+        guard store.availabilityKnown else { return store.probingAvailability ? "正在读取…" : "暂未获取" }
+        let labels = ["primary", "secondary"].filter(store.canSelect).map(store.quotaLabel)
+        return labels.isEmpty ? "暂无可用窗口" : labels.joined(separator: "、")
     }
 
     private var menuPreview: some View {
@@ -326,84 +423,69 @@ struct SettingsView: View {
         .help("菜单栏示例；数字为示意数据")
     }
 
-    private var codexSettings: some View {
-        Form {
-            Section {
-                Picker("当前主额度", selection: Binding(
-                    get: { store.draft.window },
-                    set: { selected in
-                        if store.canSelect(selected) {
-                            store.windowPickedDuringProbe = true
-                            store.draft.window = selected
-                        }
-                    }
-                )) {
-                    ForEach(["primary", "secondary"], id: \.self) { key in
-                        Text(store.quotaLabel(key) + (store.canSelect(key) ? "" : "（暂无数据）"))
-                            .tag(key).disabled(!store.canSelect(key))
+    @ViewBuilder private var codexDisplaySettings: some View {
+        Section {
+            Picker("当前主额度", selection: Binding(
+                get: { store.draft.window },
+                set: { selected in
+                    if store.canSelect(selected) {
+                        store.windowPickedDuringProbe = true
+                        store.draft.window = selected
                     }
                 }
-                if store.availabilityKnown && store.availableWindows.isEmpty {
-                    Text("当前没有可用额度窗口").font(.caption).foregroundStyle(.secondary)
+            )) {
+                ForEach(["primary", "secondary"], id: \.self) { key in
+                    Text(store.quotaLabel(key) + (store.canSelect(key) ? "" : "（暂无数据）"))
+                        .tag(key).disabled(!store.canSelect(key))
                 }
-                Picker("数字含义", selection: $store.draft.display) {
-                    Text("剩余百分比").tag("remaining")
-                    Text("已用百分比").tag("used")
+            }
+            if store.availabilityKnown && store.availableWindows.isEmpty {
+                Text("当前没有可用额度窗口").font(.caption).foregroundStyle(.secondary)
+            }
+            PercentagePicker(display: $store.draft.display)
+            Toggle("显示每日用量", isOn: $store.draft.show_tokens)
+            Toggle("显示重置倒计时", isOn: $store.draft.show_countdown)
+        } header: { Text("弹窗显示") }
+        Section {
+            Toggle("菜单内低额度提示", isOn: $store.draft.low_quota_warning)
+            if store.draft.low_quota_warning {
+                Picker("剩余不超过", selection: $store.draft.low_quota_threshold) {
+                    ForEach([10, 20, 30], id: \.self) { value in Text("\(value)%").tag(value) }
                 }
-                Toggle("显示每日用量", isOn: $store.draft.show_tokens)
-                Toggle("显示重置倒计时", isOn: $store.draft.show_countdown)
-            } header: { Text("用量显示") }
-            Section {
-                Toggle("菜单内低额度提示", isOn: $store.draft.low_quota_warning)
-                if store.draft.low_quota_warning {
-                    Picker("剩余不超过", selection: $store.draft.low_quota_threshold) {
-                        ForEach([10, 20, 30], id: \.self) { value in Text("\(value)%").tag(value) }
-                    }
-                }
-                Picker("额度记录过时提醒", selection: $store.draft.stale_minutes) {
-                    ForEach([15, 30, 60, 120], id: \.self) { minute in Text("超过 \(minute) 分钟").tag(minute) }
-                }
-                Text("低额度提示检查两个窗口，仅在数据未过时时显示；过时阈值同时用于 Codex 和 OpenCode 菜单栏指标。")
-                    .font(.caption).foregroundStyle(.secondary)
-            } header: { Text("提醒") }
-        }.formStyle(.grouped)
+            }
+            Picker("额度记录过时提醒", selection: $store.draft.stale_minutes) {
+                ForEach([15, 30, 60, 120], id: \.self) { minute in Text("超过 \(minute) 分钟").tag(minute) }
+            }
+            Text("过时提醒适用于所有菜单栏额度指标。")
+                .font(.caption).foregroundStyle(.secondary)
+        } header: { Text("提醒") }
     }
 
-    private var openCodeSettings: some View {
-        Form {
-            Section {
-                Picker("数字含义", selection: $store.draft.opencode_display) {
-                    Text("剩余百分比").tag("remaining")
-                    Text("已用百分比").tag("used")
-                }
-            } header: { Text("额度显示") }
-            Section {
-                Toggle("在弹层显示 Go 额度", isOn: $store.draft.opencode_show_go)
-                Toggle(store.quotaLabel("rolling"), isOn: $store.draft.opencode_show_rolling)
-                    .disabled(!store.draft.opencode_show_go)
-                Toggle(store.quotaLabel("weekly"), isOn: $store.draft.opencode_show_weekly)
-                    .disabled(!store.draft.opencode_show_go)
-                Toggle(store.quotaLabel("monthly"), isOn: $store.draft.opencode_show_monthly)
-                    .disabled(!store.draft.opencode_show_go)
-                Text("仅影响弹层；菜单栏显示项在“外观”中单独设置。Go 额度需要 OpenCode 已登录。")
-                    .font(.caption).foregroundStyle(.secondary)
-            } header: { Text("Go 额度") }
-            Section {
-                Toggle("显示本地统计", isOn: $store.draft.opencode_show_stats)
-                if store.draft.opencode_show_stats {
-                    Picker("统计范围", selection: $store.draft.opencode_days) {
-                        Text("近 7 日").tag(7)
-                        Text("近 30 日").tag(30)
-                    }
-                    Toggle("详情中显示费用", isOn: $store.draft.opencode_show_cost)
-                }
-            } header: { Text("本地统计") }
-            Section {
-                TextField("CLI 路径", text: $store.draft.opencode_cli, prompt: Text("留空自动探测"))
-                Text("自动查找 PATH、nvm、Homebrew 等位置的 opencode。")
-                    .font(.caption).foregroundStyle(.secondary)
-            } header: { Text("OpenCode CLI") }
-        }.formStyle(.grouped)
+    @ViewBuilder private var openCodeDisplaySettings: some View {
+        Section {
+            PercentagePicker(display: $store.draft.opencode_display)
+        } header: { Text("弹窗显示") }
+        Section {
+            Toggle("在弹层显示 Go 额度", isOn: $store.draft.opencode_show_go)
+            Toggle(store.quotaLabel("rolling"), isOn: $store.draft.opencode_show_rolling)
+                .disabled(!store.draft.opencode_show_go)
+            Toggle(store.quotaLabel("weekly"), isOn: $store.draft.opencode_show_weekly)
+                .disabled(!store.draft.opencode_show_go)
+            Toggle(store.quotaLabel("monthly"), isOn: $store.draft.opencode_show_monthly)
+                .disabled(!store.draft.opencode_show_go)
+            Text("登录 OpenCode 后可查看 Go 额度。")
+                .font(.caption).foregroundStyle(.secondary)
+        } header: { Text("Go 额度") }
+        Section {
+            Toggle("显示本地统计", isOn: $store.draft.opencode_show_stats)
+            if store.draft.opencode_show_stats {
+                Picker("统计范围", selection: $store.draft.opencode_days) {
+                    Text("近 7 日").tag(7)
+                    Text("近 30 日").tag(30)
+                }.pickerStyle(.segmented)
+                Toggle("详情中显示费用", isOn: $store.draft.opencode_show_cost)
+            }
+        } header: { Text("本地统计") }
     }
 
     private func menuBarSelection(_ metric: MenuBarMetric) -> Binding<Bool> {
@@ -465,6 +547,135 @@ struct SettingsView: View {
     }
 }
 
+private struct PercentagePicker: View {
+    @Binding var display: String
+    var body: some View {
+        Picker("数字含义", selection: $display) {
+            Text("剩余百分比").tag("remaining")
+            Text("已用百分比").tag("used")
+        }.pickerStyle(.segmented)
+    }
+}
+
+private struct ClaudeAccountSettings: View {
+    let display: String
+    @StateObject private var connection = Connection()
+
+    @MainActor private final class Connection: ObservableObject {
+        @Published var report: ClaudeReport?
+        @Published var busy = false
+
+        func update(_ action: String) async {
+            guard !busy else { return }
+            busy = true
+            report = await ClaudeReport.load(action)
+            busy = false
+        }
+    }
+
+    var body: some View {
+        Section("Claude Code") {
+            HStack {
+                Text("状态栏同步")
+                Spacer()
+                if connection.busy {
+                    ProgressView().controlSize(.small)
+                } else if let report = connection.report {
+                    if report.error == nil {
+                        Text(report.connected ? "已连接" : "未连接").foregroundStyle(.secondary)
+                    }
+                    Button(report.error != nil ? "重试" : report.connected ? "断开" : "连接") {
+                        Task { await connection.update(report.error != nil ? "read" : report.connected ? "disconnect" : "connect") }
+                    }
+                }
+            }
+            if let error = connection.report?.error {
+                Text(error).foregroundStyle(.orange)
+            } else if let report = connection.report, report.connected {
+                if report.windows.isEmpty {
+                    Text(report.statusText).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(report.windows) { window in
+                        LabeledContent(window.label, value: (display == "used" ? "已用 " : "剩余 ")
+                                       + "\(Int(window.amount(display: display).rounded()))%")
+                    }
+                }
+            } else {
+                Text("连接后，Claude Code 会在订阅会话中同步 5 小时和每周额度。已有状态栏会继续显示。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Link("打开 Claude 官方用量页面", destination: URL(string: "https://claude.ai/settings/usage")!)
+        }
+        .task { await connection.update("read") }
+    }
+}
+
+private struct DeepSeekAccountSettings: View {
+    @ObservedObject var store: DeepSeekStore
+    @StateObject private var editor = DeepSeekKeyEditor()
+
+    var body: some View {
+        Section("账户") {
+            HStack {
+                Text("API 密钥")
+                Spacer()
+                if !editor.editing && (!store.loading || store.configured) {
+                    Text(store.configured ? "已配置" : "未配置").foregroundStyle(.secondary)
+                }
+                Button(editor.editing ? "取消" : store.configured ? "更换密钥" : "添加密钥") {
+                    if editor.editing { editor.close() } else { editor.editing = true }
+                }
+                .disabled(store.loading && !store.configured && !editor.editing)
+            }
+            if editor.editing {
+                DeepSeekKeyForm(store: store, editor: editor).padding(.vertical, 3)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("账户余额").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    Spacer()
+                    if let date = store.updatedAt {
+                        Text(date, style: .time).font(.caption).foregroundStyle(.tertiary)
+                            .help("上次成功查询的时间")
+                    }
+                    if store.loading {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在查询余额")
+                    } else if store.configured {
+                        Button { store.refresh(enabled: true) } label: {
+                            Label("刷新余额", systemImage: "arrow.clockwise")
+                        }.buttonStyle(.borderless)
+                    }
+                }
+                if let rows = store.balance?.balanceInfos, !rows.isEmpty {
+                    UsageCountUp(animate: true) { progress in
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(rows.indices, id: \.self) { index in
+                                let row = rows[index]
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(DeepSeekBalance.amount(row.totalBalance, progress: progress))
+                                        .font(.system(size: 29, weight: .semibold, design: .rounded))
+                                        .monospacedDigit().accessibilityLabel(row.totalBalance)
+                                    Text(row.currency).foregroundStyle(.secondary)
+                                }
+                                Text("充值 \(row.toppedUpBalance)　·　赠送 \(row.grantedBalance)")
+                                    .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                            }
+                        }
+                    }.id(store.balanceRevision)
+                } else if !store.loading && store.message == nil {
+                    Text(store.configured ? "接口未返回余额明细" : "添加 API 密钥后可查询余额")
+                        .foregroundStyle(.secondary)
+                }
+                if store.balance?.isAvailable == false {
+                    Text("余额不足，API 调用不可用").foregroundStyle(.orange)
+                }
+                if let message = store.message { Text(message).foregroundStyle(.orange) }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
 @main struct CodexUsageSettingsApp: App {
     var body: some Scene {
         Window("用量设置", id: "settings") {
@@ -492,6 +703,7 @@ struct SettingsView: View {
                 }
                 #endif
             }
-        }.windowResizability(.contentSize)
+        }.defaultSize(width: 640, height: 500)
+        .windowResizability(.contentSize)
     }
 }

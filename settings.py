@@ -11,7 +11,8 @@ DEFAULTS = dict(refresh_minutes=5, window='primary', display='remaining',
                 show_tokens=True, show_countdown=True, label_size=7,
                 value_size=12, weight='regular', width=30, value_offset=0,
                 stale_minutes=15, low_quota_warning=False, low_quota_threshold=20,
-                show_codex=True, show_opencode=False, show_deepseek=False,
+                show_codex=True, show_opencode=False, show_deepseek=False, deepseek_show_breakdown=True,
+                show_claude=False, claude_display='remaining',
                 opencode_display='remaining', opencode_days=7,
                 opencode_show_go=True, opencode_show_rolling=True,
                 opencode_show_weekly=True, opencode_show_monthly=True,
@@ -27,18 +28,18 @@ def validate(raw, *, allow_unknown_metrics=False):
     for key, choices in dict(refresh_minutes=INTERVALS, window=('primary', 'secondary'),
                              display=('remaining', 'used'), weight=('regular', 'medium', 'semibold'),
                              stale_minutes=(15, 30, 60, 120), low_quota_threshold=(10, 20, 30),
-                             opencode_display=('remaining', 'used'), opencode_days=(7, 30)).items():
+                             opencode_display=('remaining', 'used'), claude_display=('remaining', 'used'), opencode_days=(7, 30)).items():
         if result[key] not in choices or isinstance(result[key], bool):
             raise ValueError(f'无效设置：{key}')
     for key in ('show_tokens', 'show_countdown', 'low_quota_warning', 'show_codex', 'show_opencode', 'show_deepseek',
-                'opencode_show_go', 'opencode_show_rolling', 'opencode_show_weekly', 'opencode_show_monthly',
+                'show_claude', 'deepseek_show_breakdown', 'opencode_show_go', 'opencode_show_rolling', 'opencode_show_weekly', 'opencode_show_monthly',
                 'opencode_show_stats', 'opencode_show_cost'):
         if not isinstance(result[key], bool):
             raise ValueError(f'无效设置：{key}')
     for key in ('refresh_minutes', 'stale_minutes', 'low_quota_threshold', 'opencode_days'):
         if type(result[key]) is not int:
             raise ValueError(f'无效设置：{key}')
-    if not result['show_codex'] and not result['show_opencode'] and not result['show_deepseek']:
+    if not result['show_codex'] and not result['show_opencode'] and not result['show_deepseek'] and not result['show_claude']:
         raise ValueError('至少保留一张卡片')
     if not isinstance(result['opencode_cli'], str):
         raise ValueError('无效设置：opencode_cli')

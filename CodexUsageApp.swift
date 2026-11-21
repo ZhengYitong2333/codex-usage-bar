@@ -235,6 +235,8 @@ final class AppSettings: ObservableObject {
 @MainActor
 final class UsageStore: ObservableObject {
     @Published var model: UIModel?
+    @Published var claude: ClaudeReport?
+    private var claudeLoading = false
     @Published var opencode: OpenCodeModel?
     private(set) var codexQuotaRevision = 0
     private(set) var openCodeQuotaRevision = 0
@@ -260,7 +262,33 @@ final class UsageStore: ObservableObject {
         onModel?(model)
         refreshCodex()
         refreshOpenCode()
+        refreshClaude()
         deepseek.refresh(enabled: settings.preferences.show_deepseek)
+    }
+
+    private func refreshClaude() {
+        guard settings.preferences.show_claude || settings.menuBarItems.contains(where: { $0.provider == "claude" }) else {
+            claude = nil
+            return
+        }
+        guard !claudeLoading else { return }
+        claudeLoading = true
+        Task {
+            let report = await ClaudeReport.load()
+            claudeLoading = false
+            guard settings.preferences.show_claude || settings.menuBarItems.contains(where: { $0.provider == "claude" }) else { return }
+            claude = report
+            onModel?(model)
+        }
+    }
+
+    var claudeMetrics: [MenuBarMetric] {
+        settings.catalog.filter { $0.provider == "claude" }.map { definition in
+            var metric = definition
+            metric.used = claude?.windows.first { $0.key == metric.meter }?.used
+            metric.updated = claude?.updated
+            return metric
+        }
     }
 
     private func refreshCodex() {
@@ -487,7 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func apply(_ model: UIModel?) {
         let values = StatusIcon.values(selected: store.settings.menuBarItems, catalog: store.settings.catalog,
-                                       readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []),
+                                       readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []) + store.claudeMetrics,
                                        staleMinutes: store.settings.staleMinutes)
         let prefs = store.settings.preferences
         let icon = UIModel.Icon(labelSize: Double(prefs.label_size), valueSize: Double(prefs.value_size),
@@ -675,7 +703,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func refreshNow() { store.refresh() }
 
     @objc private func openUsage() {
-        AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode)
+        AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode, showClaude: store.settings.preferences.show_claude)
     }
 
     @objc private func openSettings() {
@@ -697,15 +725,16 @@ extension AppDelegate: NSPopoverDelegate {
 
 @MainActor
 enum AppLinks {
-    static func usageURL(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool = true) -> URL {
+    static func usageURL(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool = true, showClaude: Bool = false) -> URL {
         if showCodex { return URL(string: "https://chatgpt.com/codex/settings/usage")! }
+        if !showOpenCode && showClaude { return URL(string: "https://claude.ai/settings/usage")! }
         if !showOpenCode { return URL(string: "https://platform.deepseek.com/usage")! }
         if let text = openCodeURL, let url = URL(string: text), ["https", "http"].contains(url.scheme) { return url }
         return URL(string: "https://opencode.ai/console")!
     }
 
-    static func openUsage(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool) {
-        NSWorkspace.shared.open(usageURL(showCodex: showCodex, openCodeURL: openCodeURL, showOpenCode: showOpenCode))
+    static func openUsage(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool, showClaude: Bool = false) {
+        NSWorkspace.shared.open(usageURL(showCodex: showCodex, openCodeURL: openCodeURL, showOpenCode: showOpenCode, showClaude: showClaude))
     }
 
     static func settingsURL(beside bundle: URL = Bundle.main.bundleURL) -> URL? {
@@ -726,7 +755,7 @@ enum AppLinks {
 }
 
 enum ProviderCardID: String, CaseIterable {
-    case codex, opencode, deepseek
+    case codex, opencode, deepseek, claude
 
     static func order(from saved: String) -> [Self] {
         var order: [Self] = []
@@ -752,6 +781,7 @@ enum ProviderCardID: String, CaseIterable {
         switch self {
         case .codex: return settings.show_codex
         case .opencode: return settings.show_opencode
+        case .claude: return settings.show_claude
         case .deepseek: return settings.show_deepseek
         }
     }
@@ -894,7 +924,38 @@ struct PopoverView: View {
         case .codex: codexCard
         case .opencode:
             OpenCodeCard(store: store, openID: openID, animateBar: animateBar, onHoverChange: onHoverChange)
-        case .deepseek: DeepSeekCard(store: store.deepseek, animate: animateBar) { ProviderCardTitle(title: $0) }
+        case .claude:
+            VStack(alignment: .leading, spacing: 13) {
+                ProviderCardTitle(title: "Claude 额度")
+                if let report = store.claude, let first = report.windows.first {
+                    let display = store.settings.preferences.claude_display
+                    let mode = display == "used" ? "已用" : "剩余"
+                    let amount = first.amount(display: display)
+                    QuotaGauge(label: first.label, mode: mode, amount: amount, fraction: amount / 100,
+                               format: .percent, animate: animateBar).id(report.updated)
+                    if let reset = first.reset {
+                        Text("\(Date(timeIntervalSince1970: reset).formatted(date: .abbreviated, time: .shortened)) 重置")
+                            .font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    }
+                    ForEach(report.windows.dropFirst()) { window in
+                        HStack {
+                            Text(window.label)
+                            Spacer()
+                            Text("\(mode) \(Int(window.amount(display: display).rounded()))%").monospacedDigit()
+                        }.font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    }
+                    if let stamp = report.updated {
+                        Text("更新于 \(Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(store.claude?.statusText ?? "正在读取 Claude Code…")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+            }
+        case .deepseek:
+            DeepSeekCard(store: store.deepseek, animate: animateBar,
+                         showBreakdown: store.settings.preferences.deepseek_show_breakdown) { ProviderCardTitle(title: $0) }
         }
     }
 
@@ -1043,7 +1104,7 @@ struct PopoverView: View {
         HStack(spacing: 2) {
             FooterButton(icon: "arrow.clockwise", title: "刷新") { store.refresh() }
             FooterButton(icon: "arrow.up.right.square", title: "用量") {
-                AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode)
+                AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode, showClaude: store.settings.preferences.show_claude)
             }
             FooterButton(icon: "gearshape", title: "设置") {
                 AppLinks.openSettings()

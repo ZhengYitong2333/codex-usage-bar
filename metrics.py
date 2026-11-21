@@ -5,7 +5,8 @@ FIVE_HOUR = '5 小时额度'
 WEEKLY = '每周额度'
 MONTHLY = '每月额度'
 QUOTA_LABELS = {'primary': FIVE_HOUR, 'secondary': WEEKLY,
-                'rolling': FIVE_HOUR, 'weekly': WEEKLY, 'monthly': MONTHLY}
+                'rolling': FIVE_HOUR, 'weekly': WEEKLY, 'monthly': MONTHLY,
+                'five_hour': FIVE_HOUR, 'seven_day': WEEKLY}
 CATALOG = [
     dict(provider='codex', meter='auto', label='Codex 当前主额度（自动）', short_label='Codex', automatic=True),
     dict(provider='codex', meter='primary', label=f'Codex · {FIVE_HOUR}', short_label='Codex 5h'),
@@ -13,6 +14,8 @@ CATALOG = [
     dict(provider='opencode', meter='rolling', label=f'OpenCode · {FIVE_HOUR}', short_label='OpenCode'),
     dict(provider='opencode', meter='weekly', label=f'OpenCode · {WEEKLY}', short_label='OpenCode 周'),
     dict(provider='opencode', meter='monthly', label=f'OpenCode · {MONTHLY}', short_label='OpenCode 月'),
+    dict(provider='claude', meter='five_hour', label=f'Claude · {FIVE_HOUR}', short_label='Claude 5h'),
+    dict(provider='claude', meter='seven_day', label=f'Claude · {WEEKLY}', short_label='Claude 周'),
 ]
 LEGACY = {
     'codex': dict(provider='codex', meter='auto'),
@@ -59,8 +62,8 @@ def catalog(settings=None):
     settings = settings or {}
     return [{**item, 'automatic': item.get('automatic', False), 'used': None, 'updated': None,
              'quota_label': QUOTA_LABELS.get(item['meter']),
-             'display_key': 'display' if item['provider'] == 'codex' else 'opencode_display',
-             'display': settings.get('display' if item['provider'] == 'codex' else 'opencode_display', 'remaining')}
+             'display_key': 'display' if item['provider'] == 'codex' else item['provider'] + '_display',
+             'display': settings.get('display' if item['provider'] == 'codex' else item['provider'] + '_display', 'remaining')}
             for item in CATALOG]
 
 

@@ -64,6 +64,14 @@ struct DeepSeekBalance: Decodable {
     struct Row: Decodable {
         let currency, totalBalance, grantedBalance, toppedUpBalance: String
     }
+    static func amount(_ original: String, progress: Double) -> String {
+        // The settled frame always uses the exact decimal string from the API.
+        guard progress < 1, let value = Double(original), value.isFinite else { return original }
+        let places = original.split(separator: ".").dropFirst().first?.count ?? 0
+        guard places <= 15 else { return original }
+        return String(format: "%.*f", places, value * progress)
+    }
+
     let isAvailable: Bool?
     let balanceInfos: [Row]?
     let error: String?
@@ -75,6 +83,7 @@ final class DeepSeekStore: ObservableObject {
     @Published private(set) var message: String?
     @Published private(set) var loading = false
     @Published private(set) var configured = false
+    private(set) var updatedAt: Date?
     private(set) var balanceRevision = 0
     private var generation = 0
     private var enabled = false
@@ -128,7 +137,12 @@ final class DeepSeekStore: ObservableObject {
                 guard self.generation == current else { return }
                 self.loading = false
                 self.configured = hasKey
-                if errorMessage == nil, model?.balanceInfos?.isEmpty == false { self.balanceRevision += 1 }
+                if errorMessage == nil, model?.balanceInfos != nil {
+                    self.balanceRevision += 1
+                    self.updatedAt = Date()
+                } else {
+                    self.updatedAt = nil
+                }
                 self.balance = model
                 self.message = errorMessage
             }
@@ -139,6 +153,7 @@ final class DeepSeekStore: ObservableObject {
         generation += 1
         loading = false
         balance = nil
+        updatedAt = nil
         message = nil
         configured = false
     }
@@ -192,7 +207,7 @@ final class DeepSeekStore: ObservableObject {
     }
 }
 
-private final class DeepSeekKeyEditor: ObservableObject {
+final class DeepSeekKeyEditor: ObservableObject {
     @Published var editing = false
     @Published var key = ""
 
@@ -205,12 +220,13 @@ private final class DeepSeekKeyEditor: ObservableObject {
 struct DeepSeekCard<Title: View>: View {
     @ObservedObject var store: DeepSeekStore
     var animate = true
+    var showBreakdown = true
     @ViewBuilder let title: (String) -> Title
     @StateObject private var editor = DeepSeekKeyEditor()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 6) {
                 title(editor.editing ? "DeepSeek API 密钥" : "DeepSeek 官方余额")
                 Spacer()
                 if store.loading { ProgressView().controlSize(.small) }
@@ -233,7 +249,7 @@ struct DeepSeekCard<Title: View>: View {
                 .help(editor.editing ? "取消" : (store.configured ? "管理密钥" : "配置密钥"))
             }
             if editor.editing {
-                keyForm
+                DeepSeekKeyForm(store: store, editor: editor)
             }
             if let message = store.message {
                 Text(message).foregroundStyle(.orange)
@@ -247,18 +263,20 @@ struct DeepSeekCard<Title: View>: View {
                                 Spacer()
                                 Text(row.currency).font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
-                                Text(amount(row.totalBalance, progress: progress))
+                                Text(DeepSeekBalance.amount(row.totalBalance, progress: progress))
                                     .accessibilityLabel(row.totalBalance)
                                     .font(.system(size: 18, weight: .semibold, design: .rounded))
                                     .monospacedDigit()
                             }
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 20) { balanceParts(row, progress: progress) }.fixedSize()
-                                VStack(alignment: .leading, spacing: 6) { balanceParts(row, progress: progress) }
+                            if showBreakdown {
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 20) { balanceParts(row, progress: progress) }.fixedSize()
+                                    VStack(alignment: .leading, spacing: 6) { balanceParts(row, progress: progress) }
+                                }
+                                .font(.system(size: 11.5))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                             }
-                            .font(.system(size: 11.5))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
                         }
                     }
                     .opacity(0.6 + 0.4 * progress)
@@ -273,7 +291,21 @@ struct DeepSeekCard<Title: View>: View {
         .font(.system(size: 11.5))
     }
 
-    private var keyForm: some View {
+    @ViewBuilder private func balanceParts(_ row: DeepSeekBalance.Row, progress: Double) -> some View {
+        Text("充值 \(DeepSeekBalance.amount(row.toppedUpBalance, progress: progress))")
+            .accessibilityLabel("充值 \(row.toppedUpBalance)")
+        Text("赠送 \(DeepSeekBalance.amount(row.grantedBalance, progress: progress))")
+            .accessibilityLabel("赠送 \(row.grantedBalance)")
+    }
+
+}
+
+struct DeepSeekKeyForm: View {
+    @ObservedObject var store: DeepSeekStore
+    @ObservedObject var editor: DeepSeekKeyEditor
+    @FocusState private var fieldFocused: Bool
+
+    var body: some View {
         VStack(spacing: 5) {
             HStack(spacing: 7) {
                 Image(systemName: "key")
@@ -281,6 +313,7 @@ struct DeepSeekCard<Title: View>: View {
                     .accessibilityHidden(true)
                 SecureField(store.configured ? "输入新密钥" : "输入 API Key", text: $editor.key)
                     .textFieldStyle(.plain)
+                    .focused($fieldFocused)
                     .onSubmit { saveKey() }
                 Button(action: saveKey) {
                     Text("保存")
@@ -323,26 +356,12 @@ struct DeepSeekCard<Title: View>: View {
             .foregroundStyle(.secondary)
             .frame(minHeight: 20)
         }
+        .onAppear { fieldFocused = true }
         .onExitCommand { editor.close() }
     }
 
     private var canSave: Bool {
         !editor.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    @ViewBuilder private func balanceParts(_ row: DeepSeekBalance.Row, progress: Double) -> some View {
-        Text("充值 \(amount(row.toppedUpBalance, progress: progress))")
-            .accessibilityLabel("充值 \(row.toppedUpBalance)")
-        Text("赠送 \(amount(row.grantedBalance, progress: progress))")
-            .accessibilityLabel("赠送 \(row.grantedBalance)")
-    }
-
-    private func amount(_ original: String, progress: Double) -> String {
-        // The settled frame always uses the exact decimal string from the API.
-        guard progress < 1, let value = Double(original), value.isFinite else { return original }
-        let places = original.split(separator: ".").dropFirst().first?.count ?? 0
-        guard places <= 15 else { return original }
-        return String(format: "%.*f", places, value * progress)
     }
 
     private func saveKey() {

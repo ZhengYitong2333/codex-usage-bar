@@ -129,6 +129,15 @@ enum SettingsTests {
         assert(waitFor { usage.opencode?.display == "used" })
         assert(usage.model == nil && usage.openCodeQuotaRevision == 1)
 
+        usage.claude = try JSONDecoder().decode(ClaudeReport.self, from: Data("""
+        {"connected":true,"updated":2000,"windows":[{"key":"seven_day","used":31.5,"reset":9000}]}
+        """.utf8))
+        let claudeMenu = StatusIcon.values(selected: usage.claudeMetrics.map(\.id), catalog: settings.catalog,
+                                          readings: usage.claudeMetrics, staleMinutes: 15, now: 2000)
+        assert(claudeMenu.map(\.value) == ["—", "69%"])
+        assert(usage.claude?.windows.first?.amount(display: "used") == 31.5)
+        assert(AppLinks.usageURL(showCodex: false, openCodeURL: nil, showOpenCode: false, showClaude: true).host == "claude.ai")
+
         var metrics = payload.metrics
         for index in metrics.indices { metrics[index].used = 18; metrics[index].updated = 1000 }
         let values = StatusIcon.values(selected: metrics.map(\.id), catalog: metrics, readings: metrics,

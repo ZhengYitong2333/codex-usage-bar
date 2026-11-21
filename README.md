@@ -33,11 +33,11 @@
 | 想调得顺手？ | 原生 SwiftUI 设置，调整刷新周期、显示窗口、字号和提醒。 |
 | 还用 OpenCode？ | Codex 卡片下方堆叠 OpenCode 卡片，展示 Go 的滚动/每周/每月额度与近 7 日统计。 |
 
-菜单栏采用两行紧凑图形：上方为额度标签，下方跟随各自“数字含义”显示剩余或已用百分比；悬停可查看窗口说明。在“设置 → 外观 → 菜单栏显示内容”中可多选 Codex 的 5 小时／每周和 OpenCode 的滚动／每周／每月额度，也可点击“全部显示”并排展示五项。默认沿用 Codex 当前主额度的自动切换；明确选定的窗口暂无数据时显示 `—`，不替换成其他窗口。菜单栏选择与弹层卡片开关独立。
+菜单栏采用两行紧凑图形：上方为额度标签，下方跟随各自“数字含义”显示剩余或已用百分比；悬停可查看窗口说明。在“设置 → 外观 → 菜单栏显示内容”中可多选 Codex 的 5 小时／每周、OpenCode 的滚动／每周／每月和 Claude 的 5 小时／每周额度，也可点击“全部显示”并排展示。默认沿用 Codex 当前主额度的自动切换；明确选定的窗口暂无数据时显示 `—`，不替换成其他窗口。菜单栏选择与弹层卡片开关独立。
 
 ## 快速开始
 
-需要 **macOS 13+**、已登录 ChatGPT 账号的 [Codex CLI](https://learn.chatgpt.com/docs/cli)，以及 Xcode Command Line Tools 提供的 `swiftc` 和 `/usr/bin/python3`。不再依赖 SwiftBar。OpenCode 支持是可选的：安装 [OpenCode CLI](https://opencode.ai) 后，可在设置首页点「＋」添加；Go/Console 额度还需要在 OpenCode 中登录。
+需要 **macOS 13+**、已登录 ChatGPT 账号的 [Codex CLI](https://learn.chatgpt.com/docs/cli)，以及 Xcode Command Line Tools 提供的 `swiftc` 和 `/usr/bin/python3`。不再依赖 SwiftBar。OpenCode 支持是可选的：安装 [OpenCode CLI](https://opencode.ai) 后，可在设置侧栏点「＋」添加；Go/Console 额度还需要在 OpenCode 中登录。
 
 ```bash
 xcode-select --install
@@ -63,9 +63,13 @@ cd codex-usage-bar
 - **OpenCode**：自动连接本地服务（首次会由 `opencode stats` 拉起 OpenCode 后台服务），读取本机统计。Go / Console 额度需要一次交互式登录，卡片上的“登录”按钮会打开终端执行 `opencode auth login`。
 - 安装脚本本身不联网、不登录、不上传任何数据。
 
+## Claude Code 订阅额度
+
+在设置侧栏点「＋」添加 Claude，点「连接」接入 Claude Code 状态栏，再保存数据源。连接操作会立即更新本机 Claude Code 用户设置。已有状态栏继续接收原始输入并保留原有输出，点「断开」可恢复。状态栏在订阅会话收到响应后提供额度，本工具只保存窗口百分比、重置时间和采集时间。刷新菜单会读取最新本机记录，已过重置时间的窗口自动隐藏。可在「菜单栏外观」中选择 Claude 的 5 小时或每周额度。[Claude Code 状态栏字段](https://code.claude.com/docs/en/statusline)
+
 ## DeepSeek 官方余额
 
-点开菜单栏弹层，在 **DeepSeek 官方余额 → 配置密钥** 中输入开放平台 API Key，选择“保存”。卡片按币种显示总余额、充值余额、赠送余额和余额不足提示。可在同一卡片更换或移除密钥，或从“设置 → 数据源 → DeepSeek”移除卡片。启用且已配置密钥时，余额随定时刷新、打开弹层及手动刷新更新。
+点开菜单栏弹层，在 **DeepSeek 官方余额 → 配置密钥** 中输入开放平台 API Key，选择“保存”。卡片按币种显示总余额、充值余额、赠送余额和余额不足提示。在“设置 → DeepSeek”可单独刷新余额、管理密钥，或关闭菜单栏弹窗中的充值与赠送明细。启用且已配置密钥时，余额随定时刷新、打开弹层及手动刷新更新。
 
 查询只调用官方 `GET /user/balance`，密钥以明文保存在本机应用支持目录的 `deepseek.key`，文件权限为 `0600`（仅当前用户可读写）。已在旧版配置过的用户可点“配置密钥 → 迁移旧密钥”；本机文件保存并校验成功后，应用会移除对应的旧钥匙串条目。DeepSeek 单独记住可用线路两小时。[官方接口说明](https://api-docs.deepseek.com/api/get-user-balance/)
 
@@ -105,11 +109,11 @@ OpenCode 的远程额度查询也会尝试直连和代理，并独立记住成�
 
 ## 原生设置
 
-首次安装默认展示 Codex。在设置首页点「＋」逐个添加 OpenCode 或 DeepSeek，点列表项进入配置，最后点「保存并应用」。DeepSeek 密钥可在其详情中单独保存。升级沿用已有的数据源。
+首次安装默认展示 Codex。在设置侧栏点「＋」逐个添加 OpenCode、DeepSeek 或 Claude，各来源共用「账户与数据」「显示」两个分栏，切换来源会保留所选分栏。改动可跨页保留，最后点「保存并应用」或按 ⌘S。DeepSeek 密钥可在其详情中单独保存。升级沿用已有的数据源。
 
 - **常用**：刷新周期、主显示窗口、已用/剩余、今日 tokens、重置倒计时。
 - **外观**：标签字号、数字字号、字重、组件宽度及数字垂直位置，带示例预览。
-- **提醒**：可选低额度提示；Codex 与 OpenCode 菜单栏共用记录过时阈值，过时数字追加 `!` 并降低透明度。
+- **提醒**：可选低额度提示；各来源的菜单栏额度共用记录过时阈值，过时数字追加 `!` 并降低透明度。
 - **保存**：只提交改动的设置，保留文件中的其他字段，并立即通知菜单栏应用重新查询。
 
 设置保存在 `~/Library/Application Support/CodexUsage/settings.json`，不随仓库分发。

@@ -15,7 +15,10 @@ struct Preferences: Codable, Equatable {
     var low_quota_warning = false
     var low_quota_threshold = 20
     var show_codex = true
+    var show_claude = false
+    var claude_display = "remaining"
     var show_deepseek = false
+    var deepseek_show_breakdown = true
     var show_opencode = false
     var opencode_display = "remaining"
     var opencode_days = 7
