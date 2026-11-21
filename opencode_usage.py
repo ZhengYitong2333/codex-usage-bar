@@ -206,29 +206,22 @@ def console_request(url, credential, timeout=8, org_header='x-org-id'):
         headers.append(f'{org_header}: {org_id}')
     if any('\r' in header or '\n' in header for header in headers):
         raise OpenCodeError('OpenCode 凭据格式不正确')
-    command = ['/usr/bin/curl', '--disable', '--silent', '--location', '--globoff',
-               '--proto', '=http,https', '--proto-redir', '=https', '--max-time', str(timeout),
-               '--user-agent', 'CodexUsageBar/1.0', '--header', 'Accept: application/json',
-               '--header', '@-', '--write-out', '\n%{http_code}', '--url', url]
-
     def request(env):
         try:
-            result = subprocess.run(command, input=('\n'.join(headers) + '\n').encode(),
-                                    capture_output=True, timeout=timeout + 1, env=env)
+            code, status, body = codex_routes.curl_get(url, headers, timeout, env, follow_redirects=True)
         except subprocess.TimeoutExpired:
             raise ConsoleConnectionError('OpenCode 额度查询超时，请稍后重试') from None
         except OSError:
             raise OpenCodeError('无法启动 OpenCode 额度查询') from None
-        body, _, status = result.stdout.rpartition(b'\n')
         if status == b'401':
             raise OpenCodeError('OpenCode 登录凭据已失效，请重新登录')
         if status == b'403':
             raise OpenCodeError('OpenCode 额度查询被拒绝（HTTP 403），请检查 Go 订阅或访问权限')
         if status == b'429':
             raise OpenCodeError('OpenCode 额度接口暂时限流，请稍后重试')
-        if result.returncode in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92, 97):
+        if code in codex_routes.CURL_CONNECTION_ERRORS:
             raise ConsoleConnectionError('OpenCode 额度连接失败，请稍后重试')
-        if result.returncode or not status.startswith(b'2'):
+        if code or not status.startswith(b'2'):
             raise OpenCodeError('OpenCode Console 额度接口暂时不可用')
         try:
             return json.loads(body)

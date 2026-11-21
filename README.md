@@ -29,7 +29,7 @@
 | 什么时候恢复？ | 重置倒计时；详情里保留准确日期。 |
 | 数据够新吗？ | 明确区分接口查询、额度记录和本机扫描时间。 |
 | 网络临时不通？ | 回退到本机日志，并明确显示查询失败。 |
-| 没有 5 小时窗口？ | 显示“未提供”，不补造数据、不拼接旧快照。 |
+| 没有 5 小时窗口？ | 弹层只列出本次额度快照提供的窗口。 |
 | 想调得顺手？ | 原生 SwiftUI 设置，调整刷新周期、显示窗口、字号和提醒。 |
 | 还用 OpenCode？ | Codex 卡片下方堆叠 OpenCode 卡片，展示 Go 的滚动/每周/每月额度与近 7 日统计。 |
 
@@ -37,7 +37,7 @@
 
 ## 快速开始
 
-需要 **macOS 13+**、已登录 ChatGPT 账号的 [Codex CLI](https://learn.chatgpt.com/docs/cli)，以及 Xcode Command Line Tools 提供的 `swiftc` 和 `/usr/bin/python3`。不再依赖 SwiftBar。OpenCode 支持是可选的：安装 [OpenCode CLI](https://opencode.ai) 后会自动显示；Go/Console 额度还需要在 OpenCode 中登录。
+需要 **macOS 13+**、已登录 ChatGPT 账号的 [Codex CLI](https://learn.chatgpt.com/docs/cli)，以及 Xcode Command Line Tools 提供的 `swiftc` 和 `/usr/bin/python3`。不再依赖 SwiftBar。OpenCode 支持是可选的：安装 [OpenCode CLI](https://opencode.ai) 后，可在设置首页点「＋」添加；Go/Console 额度还需要在 OpenCode 中登录。
 
 ```bash
 xcode-select --install
@@ -47,7 +47,7 @@ cd codex-usage-bar
 ./install.sh
 ```
 
-安装脚本会在本机编译原生菜单栏应用和设置程序，配置登录时启动，并清理旧版本写入的 SwiftBar 插件。默认刷新周期为 **5 分钟**，在“设置…”中可改为 **1 / 2 / 5 / 10 / 15 / 30 分钟**。点开菜单栏图标会显示毛玻璃弹层，额度进度条会从 0 增长到当前值。
+安装脚本会在本机编译原生菜单栏应用和设置程序，配置登录时启动，并清理旧版本写入的 SwiftBar 插件。默认刷新周期为 **5 分钟**，在“设置…”中可改为 **1 / 2 / 5 / 10 / 15 / 30 分钟**。点开菜单栏图标会显示毛玻璃弹层，额度进度条会从 0 增长到当前值。按住服务标题上下拖动，相邻服务会让出位置；松开后保存顺序，下次打开时沿用。
 
 如不需要配置登录启动：
 
@@ -62,6 +62,12 @@ cd codex-usage-bar
 - **Codex**：自动连接。它复用已安装 Codex CLI 的登录状态，直接读取订阅额度；未登录时回退到本机日志，并在卡片上给出“登录”按钮（点击会在终端执行 `codex login`）。只有 API Key 的登录方式不适用于订阅额度查询。
 - **OpenCode**：自动连接本地服务（首次会由 `opencode stats` 拉起 OpenCode 后台服务），读取本机统计。Go / Console 额度需要一次交互式登录，卡片上的“登录”按钮会打开终端执行 `opencode auth login`。
 - 安装脚本本身不联网、不登录、不上传任何数据。
+
+## DeepSeek 官方余额
+
+点开菜单栏弹层，在 **DeepSeek 官方余额 → 配置密钥** 中输入开放平台 API Key，选择“保存”。卡片按币种显示总余额、充值余额、赠送余额和余额不足提示。可在同一卡片更换或移除密钥，或从“设置 → 数据源 → DeepSeek”移除卡片。启用且已配置密钥时，余额随定时刷新、打开弹层及手动刷新更新。
+
+查询只调用官方 `GET /user/balance`，密钥以明文保存在本机应用支持目录的 `deepseek.key`，文件权限为 `0600`（仅当前用户可读写）。已在旧版配置过的用户可点“配置密钥 → 迁移旧密钥”；本机文件保存并校验成功后，应用会移除对应的旧钥匙串条目。DeepSeek 单独记住可用线路两小时。[官方接口说明](https://api-docs.deepseek.com/api/get-user-balance/)
 
 ## 数据从哪里来
 
@@ -91,13 +97,15 @@ OpenCode 的远程额度查询也会尝试直连和代理，并独立记住成�
 
 这两种方式都复用 OpenCode 自己的登录状态：本地服务把地址和一次性服务密码写在 `~/.local/state/opencode/service.json`，Console 请求则使用 OpenCode 存储在 `~/.local/share/opencode/opencode.db` 里的账号凭据（Go 读取 `opencode-go`，Console 读取 `opencode`）。Go Key 仅用于 Go 额度查询，不用于 Console 预算接口；查询失败会显示错误，不再误报未登录。凭据只在内存中用于填充请求头，不复制、不落盘、不打印，也不会写进本工具的配置。
 
-**窗口**按实际时长识别：300 分钟对应 5 小时，10080 分钟对应每周。接口中的 `primary` 与 `secondary` 不固定对应某个时长；账户没有返回的窗口保持“未提供”。
+**窗口**按实际时长识别：300 分钟对应 5 小时，10080 分钟对应每周。接口中的 `primary` 与 `secondary` 不固定对应某个时长；弹层自动隐藏缺失的窗口，已到重置时间的窗口显示“待更新”。
 
 **故障回退**只使用最新一条本机 Codex 额度快照，并明确标注来源。超过设定时间的记录显示过时提示；重置时间已经过去时显示“待更新”，不推算成新的剩余额度。
 
-**Codex 今日 tokens**优先通过 App Server 的 [`account/usage/read`](https://learn.chatgpt.com/docs/app-server#7-token-usage-chatgpt) 读取账户每日 token 活动，按接口日期展示；未返回的日期显示“待同步”，不补造输入、输出拆分。接口不可用时回退本机日志估算，并标明来源。账户口径可能与本机 Codex 日志范围不同，不直接换算套餐余额。OpenCode tokens 仍来自本机 CLI 统计；Go API 只提供额度百分比和重置时间。
+**Codex 今日 tokens**优先通过 App Server 的 [`account/usage/read`](https://learn.chatgpt.com/docs/app-server#7-token-usage-chatgpt) 读取账户每日 token 活动，按接口日期展示；未返回的日期显示“—”，悬停可查看说明，不补造输入、输出拆分。接口不可用时回退本机日志估算，并标明来源。账户口径可能与本机 Codex 日志范围不同，不直接换算套餐余额。OpenCode tokens 仍来自本机 CLI 统计；Go API 只提供额度百分比和重置时间。
 
 ## 原生设置
+
+首次安装默认展示 Codex。在设置首页点「＋」逐个添加 OpenCode 或 DeepSeek，点列表项进入配置，最后点「保存并应用」。DeepSeek 密钥可在其详情中单独保存。升级沿用已有的数据源。
 
 - **常用**：刷新周期、主显示窗口、已用/剩余、今日 tokens、重置倒计时。
 - **外观**：标签字号、数字字号、字重、组件宽度及数字垂直位置，带示例预览。
@@ -177,7 +185,7 @@ docs/assets/hero.svg  使用虚构数据的项目展示图
 
 ## 常见问题
 
-**为什么 5 小时额度显示“未提供”？**
+**为什么弹层只显示每周额度？**
 
 接口不保证每个账号都返回两个窗口。本工具按本次响应显示，不借用历史快照凑齐。
 

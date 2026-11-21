@@ -75,7 +75,7 @@ class SettingsTests(unittest.TestCase):
         chosen = ['codex_primary', 'codex_secondary', 'opencode_rolling', 'opencode_weekly', 'opencode_monthly']
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / 'settings.json'
-            settings.save({'menu_bar_items': chosen, 'show_codex': False}, config)
+            settings.save({'menu_bar_items': chosen, 'show_codex': False, 'show_opencode': True}, config)
             self.assertEqual(settings.read(config)['menu_bar_items'], metrics.selection(chosen))
             self.assertFalse(settings.read(config)['show_codex'])
         saved = settings.validate({'menu_bar_items': chosen})
@@ -89,7 +89,7 @@ class SettingsTests(unittest.TestCase):
                 settings.validate({'menu_bar_items': items})
 
     def test_cross_field_rules_apply_outside_the_settings_window(self):
-        for raw in ({'show_codex': False, 'show_opencode': False},
+        for raw in ({'show_codex': False, 'show_opencode': False, 'show_deepseek': False},
                     {'menu_bar_items': ['codex', 'codex_primary']},
                     {'menu_bar_items': ['codex_secondary', 'codex']}):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
@@ -146,6 +146,21 @@ class ProviderSettingsTests(unittest.TestCase):
             saved = settings.read(config)
             self.assertFalse(saved['show_codex'])
             self.assertTrue(saved['show_opencode'])
+
+    def test_fresh_install_reset_and_upgrade_sources(self):
+        def sources(values):
+            return [name for name in ('codex', 'opencode', 'deepseek') if values['show_' + name]]
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'settings.json'
+            self.assertEqual(sources(settings.save({}, path)), ['codex'])
+            self.assertEqual(sources(settings.validate({})), ['codex'])
+            for old, expected in [({}, ['codex', 'opencode']),
+                                  ({'show_opencode': False}, ['codex']),
+                                  ({'show_codex': False}, ['opencode'])]:
+                path.write_text(json.dumps(old))
+                self.assertEqual(sources(settings.read(path)), expected)
+                self.assertEqual(sources(settings.save({}, path)), expected)
 
     def test_opencode_days_must_be_an_integer(self):
         with self.assertRaises(ValueError):

@@ -59,6 +59,12 @@ struct UIModel: Codable, Equatable {
     var displayedKey: String?
     var headline: Headline?
     var windows: [Window]
+    var detailWindows: [Window] {
+        windows.filter { window in
+            (window.available || window.status == "待更新") &&
+            (headline == nil || window.key != displayedKey)
+        }
+    }
     var lowQuota: [String]
     var tokens: Tokens?
     var history: [Day]
@@ -230,19 +236,20 @@ final class AppSettings: ObservableObject {
 final class UsageStore: ObservableObject {
     @Published var model: UIModel?
     @Published var opencode: OpenCodeModel?
+    private(set) var codexQuotaRevision = 0
+    private(set) var openCodeQuotaRevision = 0
     @Published var refreshing = false
     @Published var opencodeRefreshing = false
     @Published var message: String?
     @Published var opencodeMessage: String?
     var onModel: ((UIModel?) -> Void)?
 
-    private var loading = false
-    private var loadingOpenCode = false
-    private let script = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/CodexUsage/codex_usage.py")
+    let deepseek = DeepSeekStore()
+    private let script: URL
     let settings: AppSettings
 
-    init(settings: AppSettings? = nil) {
+    init(settings: AppSettings? = nil, script: URL = SettingsPayload.script) {
+        self.script = script
         self.settings = settings ?? AppSettings()
         // The settings window writes the file; a missed notification still
         // reaches the menu bar through this.
@@ -253,19 +260,24 @@ final class UsageStore: ObservableObject {
         onModel?(model)
         refreshCodex()
         refreshOpenCode()
+        deepseek.refresh(enabled: settings.preferences.show_deepseek)
     }
 
-    func refreshCodex() {
-        guard !loading else { return }
-        loading = true
+    private func refreshCodex() {
+        guard !refreshing, settings.showCodex || settings.menuBarItems.contains(where: { $0.provider == "codex" }) else { return }
+        let preferences = settings.preferences
         refreshing = true
         let script = self.script
         DispatchQueue.global(qos: .utility).async {
             let (model, error) = Self.loadCodex(script: script)
             DispatchQueue.main.async {
-                self.loading = false
                 self.refreshing = false
+                guard preferences == self.settings.preferences else {
+                    self.refreshCodex()
+                    return
+                }
                 if let model {
+                    if model.headline != nil && model.error == nil { self.codexQuotaRevision += 1 }
                     self.model = model
                     self.message = nil
                     self.onModel?(model)
@@ -277,17 +289,21 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    func refreshOpenCode() {
-        guard !loadingOpenCode else { return }
-        loadingOpenCode = true
+    private func refreshOpenCode() {
+        guard !opencodeRefreshing, settings.showOpenCode || settings.menuBarItems.contains(where: { $0.provider == "opencode" }) else { return }
+        let preferences = settings.preferences
         opencodeRefreshing = true
         let script = self.script
         DispatchQueue.global(qos: .utility).async {
             let (model, error) = Self.loadOpenCode(script: script)
             DispatchQueue.main.async {
-                self.loadingOpenCode = false
                 self.opencodeRefreshing = false
+                guard preferences == self.settings.preferences else {
+                    self.refreshOpenCode()
+                    return
+                }
                 if let model {
+                    if model.available && model.error == nil { self.openCodeQuotaRevision += 1 }
                     self.opencode = model
                     self.opencodeMessage = nil
                 } else {
@@ -310,8 +326,8 @@ final class UsageStore: ObservableObject {
         } catch {
             return (nil, "无法启动 OpenCode 查询")
         }
-        process.waitUntilExit()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         if let model = try? decoder.decode(OpenCodeModel.self, from: data) {
@@ -332,8 +348,8 @@ final class UsageStore: ObservableObject {
         } catch {
             return (nil, "无法启动额度查询")
         }
-        process.waitUntilExit()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         guard process.terminationStatus == 0, !data.isEmpty else {
             return (nil, "额度查询失败，请稍后重试")
         }
@@ -410,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = UsageStore()
     private(set) var refreshTimer: Timer?
     private var settingsObserver: NSObjectProtocol?
+    private var activePopoverID: UUID?
     private var chartPanel: NSPanel?
     private var chartPanelState = ChartPanelState()
     private var hideWorkItem: DispatchWorkItem?
@@ -472,7 +489,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let values = StatusIcon.values(selected: store.settings.menuBarItems, catalog: store.settings.catalog,
                                        readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []),
                                        staleMinutes: store.settings.staleMinutes)
-        statusItem.button?.image = StatusIcon.make(values: values, icon: model?.icon)
+        let prefs = store.settings.preferences
+        let icon = UIModel.Icon(labelSize: Double(prefs.label_size), valueSize: Double(prefs.value_size),
+                                weight: prefs.weight, width: Double(prefs.width), valueOffset: Double(prefs.value_offset))
+        statusItem.button?.image = StatusIcon.make(values: values, icon: icon)
         statusItem.button?.toolTip = values.map(\.tooltip).joined(separator: "\n")
         statusItem.button?.setAccessibilityLabel(values.map(\.label).joined(separator: "、"))
         statusItem.button?.setAccessibilityValue(values.map(\.value).joined(separator: "、"))
@@ -502,11 +522,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(nil)
             return
         }
+        let openID = UUID()
+        activePopoverID = openID
         let controller = NSHostingController(rootView: PopoverView(
             store: store,
-            openID: UUID(),
+            openID: openID,
             onHoverChange: { [weak self] rowID, hovering, days, anchor in
-                self?.chartHoverChanged(rowID: rowID, hovering: hovering, days: days, anchor: anchor)
+                guard let self, self.activePopoverID == openID, self.popover.isShown else { return }
+                self.chartHoverChanged(rowID: rowID, hovering: hovering, days: days, anchor: anchor)
             }
         ))
         if #available(macOS 13.0, *) {
@@ -582,7 +605,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         chartPanelAnchorID = rowID
         chartPanelSlide = frame.midX < popoverWindow.frame.midX ? -12 : 12
         panel.appearance = popoverWindow.effectiveAppearance
-        if hidden || switchedRow { chartPanelState.presentationID = UUID() }
+        if hidden || switchedRow {
+            chartPanelState.dayHover.clear()
+            chartPanelState.presentationID = UUID()
+        }
         panelGeneration += 1
         if hidden {
             panel.setFrame(frame.offsetBy(dx: chartPanelSlide, dy: 0), display: false)
@@ -649,7 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func refreshNow() { store.refresh() }
 
     @objc private func openUsage() {
-        AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl)
+        AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode)
     }
 
     @objc private func openSettings() {
@@ -660,31 +686,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension AppDelegate: NSPopoverDelegate {
-    func popoverDidClose(_ notification: Notification) {
+    func popoverWillClose(_ notification: Notification) {
+        activePopoverID = nil
         hideChartPanelImmediately()
     }
 }
 
 // MARK: - Popover content
 
-struct Hairline: View {
-    var body: some View {
-        Rectangle()
-            .fill(Color.primary.opacity(0.10))
-            .frame(height: 0.5)
-    }
-}
 
 @MainActor
 enum AppLinks {
-    static func usageURL(showCodex: Bool, openCodeURL: String?) -> URL {
+    static func usageURL(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool = true) -> URL {
         if showCodex { return URL(string: "https://chatgpt.com/codex/settings/usage")! }
+        if !showOpenCode { return URL(string: "https://platform.deepseek.com/usage")! }
         if let text = openCodeURL, let url = URL(string: text), ["https", "http"].contains(url.scheme) { return url }
         return URL(string: "https://opencode.ai/console")!
     }
 
-    static func openUsage(showCodex: Bool, openCodeURL: String?) {
-        NSWorkspace.shared.open(usageURL(showCodex: showCodex, openCodeURL: openCodeURL))
+    static func openUsage(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool) {
+        NSWorkspace.shared.open(usageURL(showCodex: showCodex, openCodeURL: openCodeURL, showOpenCode: showOpenCode))
     }
 
     static func settingsURL(beside bundle: URL = Bundle.main.bundleURL) -> URL? {
@@ -704,9 +725,102 @@ enum AppLinks {
     }
 }
 
+enum ProviderCardID: String, CaseIterable {
+    case codex, opencode, deepseek
+
+    static func order(from saved: String) -> [Self] {
+        var order: [Self] = []
+        for id in saved.split(separator: ",").compactMap({ Self(rawValue: String($0)) }) + allCases {
+            if !order.contains(id) { order.append(id) }
+        }
+        return order
+    }
+
+    static func reordered(_ order: [Self], moving source: Self, to target: Self,
+                          settings: Preferences) -> [Self]? {
+        let slots = order.indices.filter { order[$0].isVisible(in: settings) }
+        var visible = slots.map { order[$0] }
+        guard source != target, let from = visible.firstIndex(of: source),
+              let to = visible.firstIndex(of: target) else { return nil }
+        visible.insert(visible.remove(at: from), at: to)
+        var result = order
+        for (slot, card) in zip(slots, visible) { result[slot] = card }
+        return result
+    }
+
+    func isVisible(in settings: Preferences) -> Bool {
+        switch self {
+        case .codex: return settings.show_codex
+        case .opencode: return settings.show_opencode
+        case .deepseek: return settings.show_deepseek
+        }
+    }
+}
+
+private struct ProviderTitleBounds: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+struct ProviderCardTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(title).font(.system(size: 13.5, weight: .semibold))
+            .anchorPreference(key: ProviderTitleBounds.self, value: .bounds) { $0 }
+    }
+}
+
+private struct ProviderFrames: PreferenceKey {
+    static let defaultValue: [ProviderCardID: CGRect] = [:]
+    static func reduce(value: inout [ProviderCardID: CGRect], nextValue: () -> [ProviderCardID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+private final class SectionDrag: ObservableObject {
+    @Published var source: ProviderCardID?
+    @Published var translation: CGFloat = 0
+    var frames: [ProviderCardID: CGRect] = [:]
+
+    func destination(in visible: [ProviderCardID]) -> ProviderCardID? {
+        guard let source, let frame = frames[source] else { return nil }
+        let center = frame.midY + translation
+        if translation > 0 {
+            return visible.last { id in
+                guard let other = frames[id] else { return false }
+                return other.midY > frame.midY && center >= other.midY
+            } ?? source
+        }
+        return visible.first { id in
+            guard let other = frames[id] else { return false }
+            return other.midY < frame.midY && center <= other.midY
+        } ?? source
+    }
+
+    func offset(for id: ProviderCardID, target: ProviderCardID?) -> CGFloat {
+        guard let source, let start = frames[source], let target, let end = frames[target],
+              let row = frames[id] else { return 0 }
+        if id == source { return translation }
+        if row.midY > start.midY && row.midY <= end.midY { return -start.height }
+        if row.midY < start.midY && row.midY >= end.midY { return start.height }
+        return 0
+    }
+
+    func clear() {
+        source = nil
+        translation = 0
+    }
+}
+
 @MainActor
 struct PopoverView: View {
     @ObservedObject var store: UsageStore
+    @StateObject private var drag = SectionDrag()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("providerCardOrder") private var savedOrder = ""
     let openID: UUID
     var animateBar = true
     var onHoverChange: ((String, Bool, [UIModel.Day], NSRect) -> Void)?
@@ -715,11 +829,11 @@ struct PopoverView: View {
         let maximumHeight = max(120, min(680, (NSScreen.main?.visibleFrame.height ?? 800) - 140))
         VStack(spacing: 0) {
             ViewThatFits(in: .vertical) {
-                content.padding(16)
-                ScrollView { content.padding(16) }
+                content.padding(.horizontal, 16).padding(.vertical, 4)
+                ScrollView { content.padding(.horizontal, 16).padding(.vertical, 4) }
             }
             .frame(maxHeight: maximumHeight)
-            Hairline()
+            Divider()
             footer.padding(12)
         }
         .frame(width: 320)
@@ -727,65 +841,132 @@ struct PopoverView: View {
         .background(VisualEffectView().ignoresSafeArea())
     }
 
-    @ViewBuilder private var content: some View {
-        let showCodex = store.settings.showCodex
-        let showOpenCode = store.settings.showOpenCode
-        VStack(alignment: .leading, spacing: 12) {
-            if showCodex {
-                header
-                if let model = store.model {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let headline = model.headline {
-                            quotaBlock(headline, window: displayedWindow(model))
-                        } else {
-                            Text("暂无额度数据")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.secondary)
+    private var content: some View {
+        let order = ProviderCardID.order(from: savedOrder)
+        let visible = order.filter { $0.isVisible(in: store.settings.preferences) }
+        let target = drag.destination(in: visible)
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(visible, id: \.self) { id in
+                let lifted = drag.source == id
+                providerSection(id)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 12)
+                    .overlay(alignment: .top) {
+                        if id != visible.first && drag.source == nil { Divider() }
+                    }
+                    .background {
+                        if lifted {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(.regularMaterial)
+                                .shadow(color: .black.opacity(0.16), radius: 6, y: 3)
+                                .padding(.horizontal, -7)
                         }
-                        if let other = model.windows.first(where: { $0.key != model.displayedKey }) {
-                            otherWindow(other, mode: model.mode)
-                        }
-                        if !model.lowQuota.isEmpty {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                Text("\(model.lowQuota.joined(separator: "、"))剩余额度偏低")
+                    }
+                    .overlayPreferenceValue(ProviderTitleBounds.self) { anchor in
+                        GeometryReader { geometry in
+                            if let anchor, visible.count > 1 {
+                                let title = geometry[anchor]
+                                Color.clear
+                                    .frame(width: title.width + 4, height: title.height + 6)
+                                    .contentShape(Rectangle())
+                                    .position(x: title.midX, y: title.midY)
+                                    .gesture(reorderGesture(id, order: order, visible: visible))
+                                    .help("拖动标题调整顺序")
                             }
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.orange)
-                        }
-                        if model.authRequired == true {
-                            LoginRow(message: "未登录 Codex",
-                                     command: "codex login; echo '登录完成，可关闭此窗口'",
-                                     help: "在终端中执行 codex login")
-                        } else if let error = model.error ?? store.message {
-                            Text(error)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    Hairline()
-                    summary(model)
-                } else {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(store.message ?? "正在查询额度…")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
+                    .offset(y: drag.offset(for: id, target: target))
+                    .animation(lifted || reduceMotion ? nil : .easeOut(duration: 0.18), value: target)
+                    .zIndex(lifted ? 1 : 0)
+                    .background(GeometryReader { geometry in
+                        Color.clear.preference(key: ProviderFrames.self,
+                                               value: [id: geometry.frame(in: .named("providerList"))])
+                    })
+            }
+        }
+        .coordinateSpace(name: "providerList")
+        .onPreferenceChange(ProviderFrames.self) { drag.frames = $0 }
+        .onDisappear { drag.clear() }
+    }
+
+    @ViewBuilder private func providerSection(_ id: ProviderCardID) -> some View {
+        switch id {
+        case .codex: codexCard
+        case .opencode:
+            OpenCodeCard(store: store, openID: openID, animateBar: animateBar, onHoverChange: onHoverChange)
+        case .deepseek: DeepSeekCard(store: store.deepseek, animate: animateBar) { ProviderCardTitle(title: $0) }
+        }
+    }
+
+    private func reorderGesture(_ id: ProviderCardID, order: [ProviderCardID],
+                                visible: [ProviderCardID]) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named("providerList"))
+            .onChanged { value in
+                if drag.source == nil { drag.source = id }
+                drag.translation = value.location.y - value.startLocation.y
+            }
+            .onEnded { value in
+                let bounds = drag.frames.values.reduce(CGRect.null) { $0.union($1) }
+                withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.94)) {
+                    if bounds.contains(value.location), let target = drag.destination(in: visible),
+                       let moved = ProviderCardID.reordered(order, moving: id, to: target,
+                                                          settings: store.settings.preferences) {
+                        savedOrder = moved.map(\.rawValue).joined(separator: ",")
                     }
+                    drag.clear()
                 }
             }
-            if showOpenCode {
-                if showCodex { Hairline() }
-                OpenCodeCard(store: store, openID: openID, animateBar: animateBar,
-                             onHoverChange: onHoverChange)
+    }
+
+    private var codexCard: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            header
+            if let model = store.model {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let headline = model.headline {
+                        quotaBlock(headline, window: displayedWindow(model))
+                    } else if model.detailWindows.isEmpty {
+                        Text("暂无额度数据")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(model.detailWindows) { other in
+                        otherWindow(other, mode: model.mode)
+                    }
+                    if !model.lowQuota.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text("\(model.lowQuota.joined(separator: "、"))剩余额度偏低")
+                        }
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                    }
+                    if model.authRequired == true {
+                        LoginRow(message: "未登录 Codex",
+                                 command: "codex login; echo '登录完成，可关闭此窗口'",
+                                 help: "在终端中执行 codex login")
+                    } else if let error = model.error ?? store.message {
+                        Text(error)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                summary(model)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(store.message ?? "正在查询额度…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
 
     private var header: some View {
         HStack(spacing: 6) {
-            Text("Codex 额度").font(.system(size: 13.5, weight: .semibold))
+            ProviderCardTitle(title: "Codex 额度")
             if let plan = store.model?.plan, !plan.isEmpty {
                 Text(plan.uppercased())
                     .font(.system(size: 8.5, weight: .bold))
@@ -820,23 +1001,9 @@ struct PopoverView: View {
 
     private func quotaBlock(_ headline: UIModel.Headline, window: UIModel.Window?) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(headline.label)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(headline.mode)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Text("\(Int(headline.amount.rounded()))%")
-                        .font(.system(size: 18, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                }
-            }
-            GlassProgressBar(fraction: max(0, min(1, headline.amount / 100)),
-                             openID: openID, animate: animateBar)
-                .frame(height: 9)
+            QuotaGauge(label: headline.label, mode: headline.mode, amount: headline.amount,
+                      fraction: headline.amount / 100, format: .percent, animate: animateBar)
+                .id(store.codexQuotaRevision)
             if let reset = window?.resetText {
                 Text(reset)
                     .font(.system(size: 10.5))
@@ -847,7 +1014,7 @@ struct PopoverView: View {
 
     private func otherWindow(_ window: UIModel.Window, mode: String) -> some View {
         HStack(spacing: 8) {
-            Text(window.label).font(.system(size: 11.5)).foregroundStyle(.secondary)
+            Text(periodLabel(window.label)).font(.system(size: 11.5)).foregroundStyle(.secondary)
             Spacer()
             if window.available, let amount = window.amount {
                 Text("\(mode) \(Int(amount.rounded()))%")
@@ -866,17 +1033,17 @@ struct PopoverView: View {
     private func summary(_ model: UIModel) -> some View {
         UsageSummaryView(tokensText: model.tokens?.text, tokensLabel: model.tokens?.label,
                          updated: model.updated,
-                         stale: model.stale, history: model.history, source: model.tokensSource) { hovering, anchor in
+                         stale: model.stale, history: model.history, source: model.tokensSource,
+                         note: "额度来源：\(model.source)。" + (model.tokensNote ?? "本机日志估算，按本机时区统计。")) { hovering, anchor in
             onHoverChange?(openID.uuidString + "-codex", hovering, model.history, anchor)
         }
-        .help("额度来源：\(model.source)。" + (model.tokensNote ?? "本机日志估算，按本机时区统计。"))
     }
 
     private var footer: some View {
         HStack(spacing: 2) {
             FooterButton(icon: "arrow.clockwise", title: "刷新") { store.refresh() }
             FooterButton(icon: "arrow.up.right.square", title: "用量") {
-                AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl)
+                AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode)
             }
             FooterButton(icon: "gearshape", title: "设置") {
                 AppLinks.openSettings()
@@ -893,38 +1060,34 @@ struct UsageSummaryView: View {
     var stale = false
     let history: [UIModel.Day]
     var source: String? = nil
+    var note: String? = nil
     var onHover: ((Bool, NSRect) -> Void)?
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                if let tokensText {
-                    Text(tokensText == "待同步"
-                         ? "tokens 待同步"
-                         : "\(tokensLabel ?? "今日") \(tokensText) tokens")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                HStack(spacing: 4) {
-                    Image(systemName: "clock").font(.system(size: 8.5))
-                    Text("更新于 \(updated)" + (source.map { " · " + $0 } ?? "")).font(.system(size: 10))
-                    if stale {
-                        Text("已过时")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.orange)
-                    }
-                }
-                .foregroundStyle(.secondary)
+        let timestamp = "更新于 \(updated)" + (source.map { " · " + $0 } ?? "")
+        let details = [timestamp, note].compactMap { $0 }.joined(separator: "\n")
+        HStack(spacing: 6) {
+            if let tokensText {
+                Text(tokensText == "待同步" ? "用量待同步" : "\(tokensLabel ?? "今日") \(tokensText)")
+                    .font(.system(size: 11.5))
+            } else {
+                Text(timestamp).font(.system(size: 10.5))
             }
-            Spacer(minLength: 6)
+            if stale {
+                Text("已过时").font(.system(size: 9, weight: .medium)).foregroundStyle(.orange)
+            }
+            Spacer(minLength: 4)
             if history.count > 1 {
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("近 7 日").font(.system(size: 9)).foregroundStyle(.secondary)
-                    Sparkline(days: history)
-                }
+                Sparkline(days: history)
+                    .accessibilityLabel("近 7 日用量")
             }
         }
+        .frame(minHeight: 24)
+        .foregroundStyle(.secondary)
         .contentShape(Rectangle())
         .overlay(HoverTracking(debugTag: "row") { onHover?($0, $1) })
+        .help(details)
+        .accessibilityHint(details)
     }
 }
 
@@ -963,8 +1126,10 @@ struct ChartHoverPresence {
 
 final class HoverTrackingView: NSView {
     var onHover: ((Bool, NSRect) -> Void)?
+    var onPosition: ((CGPoint?) -> Void)?
     var debugTag = "view"
     private var area: NSTrackingArea?
+    private var exitCheck: Timer?
     private(set) var isInside = false
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -994,7 +1159,9 @@ final class HoverTrackingView: NSView {
 
     func refreshHover(repeatInside: Bool = false) {
         DispatchQueue.main.async { [weak self] in
-            self?.updateHover(atScreenPoint: NSEvent.mouseLocation, repeatInside: repeatInside)
+            // A layout or data refresh must not initiate a hover.
+            guard let self, self.isInside else { return }
+            self.updateHover(atScreenPoint: NSEvent.mouseLocation, repeatInside: repeatInside)
         }
     }
 
@@ -1004,18 +1171,37 @@ final class HoverTrackingView: NSView {
             return
         }
         let local = convert(window.convertPoint(fromScreen: point), from: nil)
-        report(visibleRect.contains(local), repeatInside: repeatInside)
+        let inside = visibleRect.contains(local)
+        report(inside, repeatInside: repeatInside)
+        if inside {
+            onPosition?(CGPoint(x: local.x - bounds.minX,
+                                y: isFlipped ? local.y - bounds.minY : bounds.maxY - local.y))
+        }
     }
 
     private func report(_ inside: Bool, repeatInside: Bool = false) {
         guard inside != isInside || (inside && repeatInside) else { return }
-        isInside = inside
+        if inside != isInside {
+            isInside = inside
+            exitCheck?.invalidate()
+            exitCheck = nil
+            if inside {
+                // AppKit can omit mouseExited when a tracking area or window moves.
+                let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
+                    guard let self else { timer.invalidate(); return }
+                    self.updateHover(atScreenPoint: NSEvent.mouseLocation)
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                exitCheck = timer
+            }
+        }
+        if !inside { onPosition?(nil) }
         hoverLog("\(debugTag) hover=\(inside)")
         let frame = window.map { $0.convertToScreen(convert(bounds, to: nil)) } ?? .zero
         onHover?(inside, frame)
     }
 
-    override func mouseEntered(with event: NSEvent) { report(true) }
+    override func mouseEntered(with event: NSEvent) { updateHover(atScreenPoint: NSEvent.mouseLocation) }
     override func mouseExited(with event: NSEvent) { report(false) }
     override func mouseMoved(with event: NSEvent) {
         updateHover(atScreenPoint: NSEvent.mouseLocation)
@@ -1024,17 +1210,20 @@ final class HoverTrackingView: NSView {
 
 struct HoverTracking: NSViewRepresentable {
     var debugTag = "view"
+    var onPosition: ((CGPoint?) -> Void)? = nil
     let onHover: (Bool, NSRect) -> Void
 
     func makeNSView(context: Context) -> HoverTrackingView {
         let view = HoverTrackingView()
         view.onHover = onHover
+        view.onPosition = onPosition
         view.debugTag = debugTag
         return view
     }
 
     func updateNSView(_ view: HoverTrackingView, context: Context) {
         view.onHover = onHover
+        view.onPosition = onPosition
         view.debugTag = debugTag
         // New usage can arrive while the pointer has stayed inside the row.
         view.refreshHover(repeatInside: true)
@@ -1044,6 +1233,7 @@ struct HoverTracking: NSViewRepresentable {
 final class ChartPanelState: ObservableObject {
     @Published var days: [UIModel.Day] = []
     @Published var presentationID = UUID()
+    let dayHover = DayHoverState()
 }
 
 final class UsageChartPanel: NSPanel {
@@ -1069,15 +1259,21 @@ final class UsageChartPanel: NSPanel {
 
 struct ChartPanelView: View {
     @ObservedObject var state: ChartPanelState
-    var previewIndex: Int? = nil
     let onHover: (Bool) -> Void
 
     var body: some View {
-        UsageChartCard(days: state.days, previewIndex: previewIndex)
+        UsageChartCard(days: state.days, hover: state.dayHover)
             .id(state.presentationID)
             .frame(width: UsageChartPanel.size.width, height: UsageChartPanel.size.height)
             .contentShape(Rectangle())
-            .overlay(HoverTracking(debugTag: "panel") { inside, _ in onHover(inside) })
+            .overlayPreferenceValue(ChartPlotBounds.self) { anchor in
+                GeometryReader { geometry in
+                    let plot = anchor.map { geometry[$0] } ?? .zero
+                    HoverTracking(debugTag: "panel", onPosition: { point in
+                        state.dayHover.update(point: point, plot: plot, count: state.days.count)
+                    }) { inside, _ in onHover(inside) }
+                }
+            }
     }
 }
 
@@ -1136,12 +1332,11 @@ struct OpenCodeCard: View {
     var onHoverChange: ((String, Bool, [UIModel.Day], NSRect) -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 13) {
             header
             if let model = store.opencode, model.available {
                 quota(model)
                 if let stats = model.stats {
-                    Hairline()
                     statsView(stats, model: model)
                 }
             } else if store.opencodeRefreshing && store.opencode == nil {
@@ -1164,7 +1359,7 @@ struct OpenCodeCard: View {
 
     private var header: some View {
         HStack(spacing: 6) {
-            Text("OpenCode 额度").font(.system(size: 13.5, weight: .semibold))
+            ProviderCardTitle(title: "OpenCode 额度")
             if store.opencode?.goMeters?.isEmpty == false {
                 Text("GO")
                     .font(.system(size: 8.5, weight: .bold))
@@ -1184,33 +1379,19 @@ struct OpenCodeCard: View {
     private func quota(_ model: OpenCodeModel) -> some View {
         if let meters = model.goMeters, let primary = meters.first {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(primary.label).font(.system(size: 12)).foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(model.display == "remaining" ? "剩余" : "已用")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        Text("\(Int(primary.amount.rounded()))%")
-                            .font(.system(size: 18, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                    }
-                }
-                GlassProgressBar(fraction: max(0, min(1, primary.amount / 100)),
-                                 openID: openID, animate: animateBar)
-                    .frame(height: 9)
+                QuotaGauge(label: primary.label, mode: model.display == "remaining" ? "剩余" : "已用",
+                          amount: primary.amount, fraction: primary.amount / 100,
+                          format: .percent, animate: animateBar)
+                    .id(store.openCodeQuotaRevision)
                 if let reset = primary.resetText {
                     Text(reset).font(.system(size: 10.5)).foregroundStyle(.tertiary)
                 }
             }
-            ForEach(Array(meters.dropFirst())) { meter in
-                HStack(spacing: 8) {
-                    Text(meter.label).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(model.display == "remaining" ? "剩余" : "已用") \(Int(meter.amount.rounded()))%")
-                        .font(.system(size: 11.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+            if meters.count > 1 {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 20) { secondaryMeters(meters, display: model.display) }
+                        .fixedSize()
+                    VStack(alignment: .leading, spacing: 6) { secondaryMeters(meters, display: model.display) }
                 }
             }
             if meters.contains(where: \.limited) {
@@ -1223,21 +1404,11 @@ struct OpenCodeCard: View {
             }
         } else if let budgets = model.budgets, let primary = budgets.first {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(primary.label).font(.system(size: 12)).foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(model.display == "remaining" ? "剩余" : "已用")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        Text(dollars(model.display == "remaining" ? primary.remaining : primary.spent))
-                            .font(.system(size: 18, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                    }
-                }
-                GlassProgressBar(fraction: budgetFraction(primary, display: model.display),
-                                 openID: openID, animate: animateBar)
-                    .frame(height: 9)
+                QuotaGauge(label: primary.label, mode: model.display == "remaining" ? "剩余" : "已用",
+                          amount: model.display == "remaining" ? primary.remaining : primary.spent,
+                          fraction: budgetFraction(primary, display: model.display),
+                          format: .dollars, animate: animateBar)
+                    .id(store.openCodeQuotaRevision)
                 if let reset = primary.resetText {
                     Text(reset).font(.system(size: 10.5)).foregroundStyle(.tertiary)
                 }
@@ -1270,6 +1441,20 @@ struct OpenCodeCard: View {
         }
     }
 
+    private func secondaryMeters(_ meters: [OpenCodeModel.Meter], display: String?) -> some View {
+        ForEach(Array(meters.dropFirst())) { meter in
+            let amount = "\(Int(meter.amount.rounded()))%"
+            HStack(spacing: 5) {
+                Text(periodLabel(meter.label))
+                Text(amount).monospacedDigit().fontWeight(.medium)
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(meter.label) \(display == "remaining" ? "剩余" : "已用") \(amount)")
+        }
+    }
+
     /// The CLI to sign in with, honouring the configured path.
     private var loginCommand: String {
         let configured = store.settings.opencodeCLIPath
@@ -1284,10 +1469,10 @@ struct OpenCodeCard: View {
         let history = stats.history ?? []
         return UsageSummaryView(tokensText: stats.todayText ?? "—", updated: updated,
                                 stale: model.updated.map { Date().timeIntervalSince1970 - $0 > Double(store.settings.staleMinutes * 60) } ?? false,
-                                history: history, source: "本机统计") { hovering, anchor in
+                                history: history, source: "本机统计",
+                                note: stats.error ?? "近 \(model.days ?? 7) 日合计：\(stats.totalText) tokens · \(statsSubtitle(stats))") { hovering, anchor in
             onHoverChange?(openID.uuidString + "-opencode", hovering, history, anchor)
         }
-        .help(stats.error ?? "近 \(model.days ?? 7) 日合计：\(stats.totalText) tokens · 趋势为近 7 日 · \(statsSubtitle(stats))")
     }
 
     private func statsSubtitle(_ stats: OpenCodeModel.Stats) -> String {
@@ -1312,26 +1497,48 @@ func dollars(_ value: Double) -> String {
 
 // MARK: - Glass bar
 
-final class BarAnimator: ObservableObject {
-    @Published var shown: Double
+private func periodLabel(_ label: String) -> String {
+    guard label.hasSuffix("额度"), label.count > 2 else { return label }
+    return String(label.dropLast(2)).trimmingCharacters(in: .whitespaces)
+}
 
-    init(shown: Double = 0) {
-        self.shown = shown
+private struct QuotaGauge: View {
+    enum Format { case percent, dollars }
+    let label: String
+    let mode: String
+    let amount: Double
+    let fraction: Double
+    let format: Format
+    let animate: Bool
+    private func number(_ value: Double) -> String {
+        format == .percent ? "\(Int(value.rounded()))%" : dollars(value)
+    }
+
+    var body: some View {
+        UsageCountUp(animate: animate) { gauge(progress: $0) }
+    }
+
+    private func gauge(progress: Double) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(periodLabel(label)).font(.system(size: 12)).foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(mode).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    Text(number(amount * progress))
+                        .font(.system(size: 18, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .accessibilityLabel(number(amount))
+                }
+            }
+            GlassProgressBar(fraction: max(0, min(1, fraction)) * progress)
+                .frame(height: 9)
+        }
     }
 }
 
-struct GlassProgressBar: View {
+private struct GlassProgressBar: View {
     let fraction: Double
-    let openID: UUID
-    let animate: Bool
-    @StateObject private var animator: BarAnimator
-
-    init(fraction: Double, openID: UUID, animate: Bool = true) {
-        self.fraction = fraction
-        self.openID = openID
-        self.animate = animate
-        _animator = StateObject(wrappedValue: BarAnimator(shown: animate ? 0 : fraction))
-    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -1344,21 +1551,10 @@ struct GlassProgressBar: View {
                         startPoint: .leading,
                         endPoint: .trailing
                     ))
-                    .frame(width: max(0, geometry.size.width * animator.shown))
+                    .frame(width: max(0, geometry.size.width * fraction))
             }
             .clipShape(Capsule())
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
-        }
-        .onAppear {
-            guard animate else {
-                animator.shown = fraction
-                return
-            }
-            animator.shown = 0
-            withAnimation(.easeOut(duration: 0.8)) { animator.shown = fraction }
-        }
-        .onChange(of: fraction) { newValue in
-            withAnimation(.easeOut(duration: 0.45)) { animator.shown = newValue }
         }
     }
 }
@@ -1367,23 +1563,34 @@ final class ChartAnimator: ObservableObject {
     @Published var shown = false
 }
 
-final class DayHoverState: ObservableObject {
-    @Published var index: Int?
+private struct ChartPlotBounds: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
 
-    init(index: Int? = nil) {
-        self.index = index
+final class DayHoverState: ObservableObject {
+    @Published private(set) var index: Int?
+
+    func update(point: CGPoint?, plot: CGRect, count: Int) {
+        guard let point, plot.width > 0, count > 0, plot.contains(point) else {
+            clear()
+            return
+        }
+        let column = min(count - 1, Int((point.x - plot.minX) / plot.width * CGFloat(count)))
+        if index != column { index = column }
+    }
+
+    func clear() {
+        if index != nil { index = nil }
     }
 }
 
 struct UsageChartCard: View {
     let days: [UIModel.Day]
-    @StateObject private var hover: DayHoverState
+    @ObservedObject var hover: DayHoverState
     @StateObject private var animator = ChartAnimator()
-
-    init(days: [UIModel.Day], previewIndex: Int? = nil) {
-        self.days = days
-        _hover = StateObject(wrappedValue: DayHoverState(index: previewIndex))
-    }
 
     var body: some View {
         let peak = max(days.map(\.tokens).max() ?? 0, 1)
@@ -1399,7 +1606,7 @@ struct UsageChartCard: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Text(days.contains(where: { $0.available == false })
-                         ? "已同步 \(days.filter { $0.available != false }.count) 日 · \(compactTokens(total))"
+                         ? "有记录 \(days.filter { $0.available != false }.count) 天 · \(compactTokens(total))"
                          : "共 \(compactTokens(total))")
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
@@ -1417,11 +1624,11 @@ struct UsageChartCard: View {
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
             }
-            HStack(alignment: .bottom, spacing: 3) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 0), count: max(1, days.count)), spacing: 0) {
                 ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
                     let ratio = CGFloat(day.tokens) / CGFloat(peak)
                     let active = hover.index == index
-                    let isToday = day.date == days.last?.date
+                    let isToday = hover.index == nil && day.date == days.last?.date
                     let target = max(4, ratio * 56) + (active ? 5 : 0)
                     VStack(spacing: 4) {
                         Text(day.text)
@@ -1464,16 +1671,10 @@ struct UsageChartCard: View {
                         .fill(active ? Color.primary.opacity(0.06)
                               : isToday ? Color.primary.opacity(0.03) : Color.clear))
                     .contentShape(Rectangle())
-                    .overlay(HoverTracking(debugTag: "day") { inside, _ in
-                        if inside {
-                            if hover.index != index { hover.index = index }
-                        } else if hover.index == index {
-                            hover.index = nil
-                        }
-                    })
+                    .padding(.horizontal, 1.5)
                 }
             }
-            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: hover.index)
+            .anchorPreference(key: ChartPlotBounds.self, value: .bounds) { $0 }
         }
         .onAppear {
             animator.shown = false
@@ -1490,7 +1691,7 @@ struct UsageChartCard: View {
     }
 
     private func dayDetail(_ day: UIModel.Day) -> String {
-        if day.available == false { return "当天用量待同步" }
+        if day.available == false { return "账户接口未返回当天用量" }
         if let input = day.inputTokens, let output = day.outputTokens {
             return "输入 \(compactTokens(input)) · 输出 \(compactTokens(output)) · 总计 \(day.text)"
         }

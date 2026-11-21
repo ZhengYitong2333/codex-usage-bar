@@ -15,7 +15,8 @@ struct Preferences: Codable, Equatable {
     var low_quota_warning = false
     var low_quota_threshold = 20
     var show_codex = true
-    var show_opencode = true
+    var show_deepseek = false
+    var show_opencode = false
     var opencode_display = "remaining"
     var opencode_days = 7
     var opencode_show_go = true
@@ -51,13 +52,19 @@ struct Preferences: Codable, Equatable {
     }
 }
 
-func pythonOutput(script: URL, arguments: [String]) throws -> Data {
+func pythonOutput(script: URL, arguments: [String], input: Data? = nil) throws -> Data {
     let process = Process(), output = Pipe()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
     process.arguments = [script.path] + arguments
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
+    let stdin = input.map { _ in Pipe() }
+    process.standardInput = stdin
     try process.run()
+    if let input, let stdin {
+        defer { try? stdin.fileHandleForWriting.close() }
+        try stdin.fileHandleForWriting.write(contentsOf: input)
+    }
     let data = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
     guard process.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }

@@ -6,6 +6,14 @@ func hoverLog(_ line: String) {}
 @main
 struct HoverTests {
     @MainActor static func main() throws {
+        let cards = ProviderCardID.order(from: "codex,unknown,codex")
+        assert(cards == [.codex, .opencode, .deepseek])
+        var visibility = Preferences()
+        visibility.show_deepseek = true
+        assert(ProviderCardID.reordered(cards, moving: .deepseek, to: .codex, settings: visibility)
+               == [.deepseek, .opencode, .codex])
+        assert(ProviderCardID.reordered(cards, moving: .opencode, to: .codex, settings: visibility) == nil)
+        assert(ProviderCardID.reordered(cards, moving: .codex, to: .codex, settings: visibility) == nil)
         var presence = ChartHoverPresence()
         assert(presence.shouldHide)
         presence.rowID = "old-popover-codex"
@@ -41,12 +49,30 @@ struct HoverTests {
         chartWindow.orderFront(nil)
 
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
-        let payload = try SettingsPayload.load(script: root.appendingPathComponent("codex_usage.py"), defaults: true)
+        var payload = try SettingsPayload.load(script: root.appendingPathComponent("codex_usage.py"), defaults: true)
+        payload.settings.show_opencode = true
+        payload.settings.show_deepseek = true
         let settings = AppSettings(file: root.appendingPathComponent(".build/unused-settings-stamp"), load: { payload })
         let store = UsageStore(settings: settings)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        store.model = try decoder.decode(UIModel.self, from: Data(contentsOf: root.appendingPathComponent(".build/scroll-fixture.json")))
+        var fixture = try decoder.decode(UIModel.self, from: Data(contentsOf: root.appendingPathComponent(".build/scroll-fixture.json")))
+        store.model = fixture
+        for mainKey in ["primary", "secondary"] {
+            fixture.displayedKey = mainKey
+            let otherKey = mainKey == "primary" ? "secondary" : "primary"
+            let index = fixture.windows.firstIndex { $0.key == otherKey }!
+            fixture.windows[index].available = true
+            assert(fixture.detailWindows.map(\.key) == [otherKey])
+            fixture.windows[index].available = false
+            fixture.windows[index].status = "未提供"
+            assert(fixture.detailWindows.isEmpty)
+            fixture.windows[index].status = "待更新"
+            assert(fixture.detailWindows.map(\.key) == [otherKey])
+        }
+        fixture.headline = nil
+        assert(fixture.detailWindows.count == 2)
+
         store.opencode = Preview.sampleOpenCode
         let popoverView = NSHostingView(rootView: PopoverView(store: store, openID: UUID(), animateBar: false))
         let popoverWindow = window(popoverView, size: NSSize(width: 320, height: 720))
@@ -64,11 +90,28 @@ struct HoverTests {
             row.layoutSubtreeIfNeeded()
             chart.layoutSubtreeIfNeeded()
             let rows = trackingViews(in: row).filter { $0.debugTag == "row" }
-            let columns = trackingViews(in: chart).filter { $0.debugTag == "day" }
             let panels = trackingViews(in: chart).filter { $0.debugTag == "panel" }
-            assert(rows.count == 1 && columns.count == 7 && panels.count == 1)
+            assert(rows.count == 1 && panels.count == 1)
             assert(!rowWindow.isKeyWindow && !chartWindow.isKeyWindow)
-            for view in rows + columns + panels {
+            let plot = panels[0]
+            func pointer(_ x: CGFloat, _ y: CGFloat) {
+                let screen = chartWindow.convertPoint(toScreen: plot.convert(NSPoint(x: x, y: y), to: nil))
+                plot.updateHover(atScreenPoint: screen)
+            }
+            // Drive the production panel tracker across all seven dates without a mouse exit.
+            let plotY = (0..<Int(plot.bounds.height)).first { y in
+                pointer(30, CGFloat(y))
+                return chartState.dayHover.index == 0
+            }
+            assert(plotY != nil, "Rendered chart did not expose its plot bounds")
+            for column in [0, 1, 2, 3, 4, 5, 6, 0, 5, 1] {
+                pointer(12 + (CGFloat(column) + 0.5) * (plot.bounds.width - 24) / 7, CGFloat(plotY!))
+                assert(chartState.dayHover.index == column)
+            }
+            pointer(2, 2)
+            assert(chartState.dayHover.index == nil)
+            plot.updateHover(atScreenPoint: NSPoint(x: 10000, y: 10000))
+            for view in rows + panels {
                 assert(view.bounds.width > 0 && view.bounds.height > 0)
                 view.updateTrackingAreas()
                 view.updateTrackingAreas()
@@ -92,8 +135,12 @@ struct HoverTests {
             tracker.onHover = { inside, _ in exits.append(inside) }
             let point = rowWindow.convertPoint(toScreen: tracker.convert(NSPoint(x: 5, y: 5), to: nil))
             tracker.updateHover(atScreenPoint: point)
+            // Leave the offscreen row without delivering mouseExited or any model refresh.
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            assert(exits == [true, false] && !tracker.isInside)
+            tracker.updateHover(atScreenPoint: point)
             rowWindow.contentView = NSView()
-            assert(exits == [true, false])
+            assert(exits == [true, false, true, false])
             rowWindow.orderOut(nil)
             chartWindow.orderOut(nil)
             popoverWindow.orderOut(nil)

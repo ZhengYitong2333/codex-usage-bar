@@ -15,6 +15,7 @@ build_app() {
   mkdir -p "$bundle/Contents/MacOS"
   local flags=(-O)
   if [[ "$mode" == --debug ]]; then flags+=(-D DEBUG); fi
+  flags+=("$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift")
   xcrun swiftc "${flags[@]}" -parse-as-library -target "$target" -module-cache-path "$build_dir/module-cache" \
     "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/$source" -o "$bundle/Contents/MacOS/$executable"
   cp "$project_root/$plist" "$bundle/Contents/Info.plist"

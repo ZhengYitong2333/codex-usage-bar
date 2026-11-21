@@ -144,7 +144,7 @@ def collect_usage(home, local_only=False):
                 daily = quota_api.query_usage(home)
                 data.update(account_tokens(daily, now))
                 data['tokens_source'] = '账户 API'
-                data['tokens_note'] = '账户 token 活动口径，按接口日期展示；未返回的日期显示待同步，接口不提供输入/输出拆分。'
+                data['tokens_note'] = '账户 token 活动口径，按接口日期展示；缺少记录的日期显示为 —，接口不提供输入/输出拆分。'
                 account = True
             except (quota_api.QuotaQueryError, ValueError):
                 data['tokens_note'] = '账户 token 接口暂不可用，已回退到本机日志估算。'

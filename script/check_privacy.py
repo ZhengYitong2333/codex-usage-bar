@@ -19,7 +19,7 @@ count = 0
 for entry in filter(None, tracked):
     metadata, name = entry.split('\t', 1)
     path = Path(name)
-    if path.name in ('auth.json', 'settings.json', '.env') or path.name.startswith('.env.') or path.suffix in ('.jsonl', '.log', '.db') or any(part in ('backups', 'screenshots', 'dist', '.build') for part in path.parts):
+    if path.name in ('auth.json', 'settings.json', 'deepseek.key', '.env') or path.name.startswith('.env.') or path.suffix in ('.jsonl', '.log', '.db') or any(part in ('backups', 'screenshots', 'dist', '.build') for part in path.parts):
         failures.append((name, 'Runtime or private data file'))
         continue
     if metadata.split()[0] == '120000':

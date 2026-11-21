@@ -21,6 +21,6 @@ model['error'] = '用于布局验收的长错误说明，请稍后重试。' * 4
 PY
 xcrun swiftc -D DEBUG -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path "$project_root/.build/module-cache" \
-  "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/.build/HoverAppSource.swift" \
+  "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/.build/HoverAppSource.swift" \
   "$project_root/script/test_hover.swift" -o "$project_root/.build/test-hover"
 "$project_root/.build/test-hover" "$project_root"

@@ -11,7 +11,7 @@ DEFAULTS = dict(refresh_minutes=5, window='primary', display='remaining',
                 show_tokens=True, show_countdown=True, label_size=7,
                 value_size=12, weight='regular', width=30, value_offset=0,
                 stale_minutes=15, low_quota_warning=False, low_quota_threshold=20,
-                show_codex=True, show_opencode=True,
+                show_codex=True, show_opencode=False, show_deepseek=False,
                 opencode_display='remaining', opencode_days=7,
                 opencode_show_go=True, opencode_show_rolling=True,
                 opencode_show_weekly=True, opencode_show_monthly=True,
@@ -30,7 +30,7 @@ def validate(raw, *, allow_unknown_metrics=False):
                              opencode_display=('remaining', 'used'), opencode_days=(7, 30)).items():
         if result[key] not in choices or isinstance(result[key], bool):
             raise ValueError(f'无效设置：{key}')
-    for key in ('show_tokens', 'show_countdown', 'low_quota_warning', 'show_codex', 'show_opencode',
+    for key in ('show_tokens', 'show_countdown', 'low_quota_warning', 'show_codex', 'show_opencode', 'show_deepseek',
                 'opencode_show_go', 'opencode_show_rolling', 'opencode_show_weekly', 'opencode_show_monthly',
                 'opencode_show_stats', 'opencode_show_cost'):
         if not isinstance(result[key], bool):
@@ -38,7 +38,7 @@ def validate(raw, *, allow_unknown_metrics=False):
     for key in ('refresh_minutes', 'stale_minutes', 'low_quota_threshold', 'opencode_days'):
         if type(result[key]) is not int:
             raise ValueError(f'无效设置：{key}')
-    if not result['show_codex'] and not result['show_opencode']:
+    if not result['show_codex'] and not result['show_opencode'] and not result['show_deepseek']:
         raise ValueError('至少保留一张卡片')
     if not isinstance(result['opencode_cli'], str):
         raise ValueError('无效设置：opencode_cli')
@@ -50,9 +50,19 @@ def validate(raw, *, allow_unknown_metrics=False):
     return result
 
 
+def _stored(path):
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError('设置格式不正确')
+    if 'show_deepseek' not in data:
+        # Before source selection, OpenCode was visible by default.
+        data.setdefault('show_opencode', True)
+    return data
+
+
 def read(path=CONFIG):
     try:
-        return validate(json.loads(path.read_text()), allow_unknown_metrics=True)
+        return validate(_stored(path), allow_unknown_metrics=True)
     except (OSError, ValueError, TypeError):
         return validate({})
 
@@ -75,11 +85,9 @@ def save(raw, config=CONFIG):
     if not isinstance(raw, dict):
         raise ValueError('设置格式不正确')
     try:
-        stored = json.loads(config.read_text())
+        stored = _stored(config)
     except FileNotFoundError:
         stored = {}
-    if not isinstance(stored, dict):
-        raise ValueError('设置格式不正确')
     changes = dict(raw)
     if 'menu_bar_items' in changes:
         items = metrics.selection(changes['menu_bar_items'], allow_unknown=True)

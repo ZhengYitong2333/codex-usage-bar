@@ -1,6 +1,7 @@
 """Choose a network route for remote quota queries across menu bar refreshes."""
 import json
 import os
+import subprocess
 import time
 from urllib.parse import urlsplit
 from urllib.request import getproxies, getproxies_environment
@@ -10,6 +11,7 @@ from settings import SUPPORT, atomic_write
 PROBE_INTERVAL = 2 * 60 * 60
 ROUTE_FILE = SUPPORT / 'codex-route.json'
 OPENCODE_ROUTE_FILE = SUPPORT / 'opencode-route.json'
+DEEPSEEK_ROUTE_FILE = SUPPORT / 'deepseek-route.json'
 PROXY_FILE = SUPPORT / 'codex-proxy.json'
 
 
@@ -99,3 +101,21 @@ def routed_request(path, request, connection_error):
         if route != cached:
             remember_route(path, route)
         return result
+
+
+def curl_get(url, headers, timeout, env, *, follow_redirects=False):
+    """Pass private request headers on stdin and separate HTTP status from the body."""
+    command = ['/usr/bin/curl', '--disable', '--silent', '--globoff', '--max-time', str(timeout),
+               '--user-agent', 'CodexUsageBar/1.0', '--header', 'Accept: application/json',
+               '--header', '@-', '--write-out', '\n%{http_code}', '--url', url]
+    if follow_redirects:
+        command.extend(['--location', '--proto', '=http,https', '--proto-redir', '=https'])
+    else:
+        command.extend(['--proto', '=https'])
+    result = subprocess.run(command, input=('\n'.join(headers) + '\n').encode(),
+                            capture_output=True, timeout=timeout + 1, env=env)
+    body, _, status = result.stdout.rpartition(b'\n')
+    return result.returncode, status, body
+
+
+CURL_CONNECTION_ERRORS = (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92, 97)

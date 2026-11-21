@@ -41,6 +41,35 @@ enum SettingsTests {
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporary) }
+        let keyFile = DeepSeekKeyFile(url: temporary.appendingPathComponent("deepseek.key"))
+        let absent = try keyFile.read()
+        assert(absent == nil)
+        for fixture in ["test-key-one", "test-key-two"] {
+            try keyFile.save(Data(fixture.utf8))
+            let stored = try keyFile.read()
+            let attributes = try FileManager.default.attributesOfItem(atPath: keyFile.url.path)
+            assert(stored == Data(fixture.utf8) && attributes[.posixPermissions] as? Int == 0o600)
+        }
+        do {
+            try keyFile.save(Data("legacy-fixture".utf8), replacing: false)
+            assertionFailure("Migration must not replace an existing key")
+        } catch {
+            let preserved = try keyFile.read()
+            assert(preserved == Data("test-key-two".utf8))
+        }
+        try keyFile.save(nil)
+        try keyFile.save(nil)
+        let removed = try keyFile.read()
+        assert(removed == nil)
+        try FileManager.default.createDirectory(at: keyFile.url, withIntermediateDirectories: true)
+        let sentinel = keyFile.url.appendingPathComponent("keep")
+        try Data().write(to: sentinel)
+        do {
+            try keyFile.save(nil)
+            assertionFailure("Removing a key must not delete a directory")
+        } catch {
+            assert(FileManager.default.fileExists(atPath: sentinel.path))
+        }
         let file = temporary.appendingPathComponent("settings.json")
         try defaults.write(to: file, options: .atomic)
         let settings = AppSettings(file: file, load: {
@@ -63,6 +92,42 @@ enum SettingsTests {
         assert(!settings.reloadIfChanged() && refreshes == 1 && settings.staleMinutes == 60)
         try JSONEncoder().encode(payload.settings).write(to: file, options: .atomic)
         assert(settings.reloadIfChanged() && refreshes == 2 && settings.staleMinutes == 15)
+
+        // Change settings while a quota subprocess is still producing its old response.
+        let fixture = temporary.appendingPathComponent("quota.py")
+        try """
+        import json, pathlib, sys, time
+        root = pathlib.Path(__file__).parent
+        value = json.loads((root / 'settings.json').read_text())['opencode_display']
+        if value == 'remaining':
+            (root / 'started').touch()
+            for _ in range(500):
+                if (root / 'release').exists(): break
+                time.sleep(0.01)
+        print(' ' * 200000 + json.dumps({'available': True, 'display': value}))
+        """.write(to: fixture, atomically: true, encoding: .utf8)
+        var sourcePrefs = payload.settings
+        sourcePrefs.show_codex = false
+        sourcePrefs.show_opencode = true
+        sourcePrefs.menu_bar_items = [.init(provider: "opencode", meter: "weekly")]
+        try JSONEncoder().encode(sourcePrefs).write(to: file)
+        assert(settings.reloadIfChanged())
+        let usage = UsageStore(settings: settings, script: fixture)
+        func waitFor(_ condition: () -> Bool) -> Bool {
+            let end = Date(timeIntervalSinceNow: 5)
+            while !condition() && Date() < end {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            return condition()
+        }
+        usage.refresh()
+        assert(waitFor { FileManager.default.fileExists(atPath: temporary.appendingPathComponent("started").path) })
+        sourcePrefs.opencode_display = "used"
+        try JSONEncoder().encode(sourcePrefs).write(to: file)
+        assert(settings.reloadIfChanged())
+        try Data().write(to: temporary.appendingPathComponent("release"))
+        assert(waitFor { usage.opencode?.display == "used" })
+        assert(usage.model == nil && usage.openCodeQuotaRevision == 1)
 
         var metrics = payload.metrics
         for index in metrics.indices { metrics[index].used = 18; metrics[index].updated = 1000 }
@@ -89,6 +154,11 @@ enum SettingsTests {
         assert(AppLinks.usageURL(showCodex: false, openCodeURL: nil).host == "opencode.ai")
         assert(AppLinks.usageURL(showCodex: false, openCodeURL: "file:///tmp/test").scheme == "https")
         assert(AppLinks.usageURL(showCodex: true, openCodeURL: nil).host == "chatgpt.com")
+        assert(AppLinks.usageURL(showCodex: false, openCodeURL: nil, showOpenCode: false).host == "platform.deepseek.com")
+        let balance = try decoder.decode(DeepSeekBalance.self, from: Data("""
+        {"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"0.00","granted_balance":"0","topped_up_balance":"0"}]}
+        """.utf8))
+        assert(balance.isAvailable == false && balance.balanceInfos?.first?.totalBalance == "0.00")
         let sibling = temporary.appendingPathComponent("Codex Usage Settings.app")
         try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
         assert(AppLinks.settingsURL(beside: temporary.appendingPathComponent("Codex Usage.app"))?.path == sibling.path)

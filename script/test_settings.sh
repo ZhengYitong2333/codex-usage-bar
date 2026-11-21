@@ -14,7 +14,7 @@ app = (root / 'CodexUsageApp.swift').read_text().split('// MARK: - Entry point')
 PY
 xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path "$project_root/.build/module-cache" \
-  "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/.build/SettingsTestSource.swift" \
+  "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/.build/SettingsTestSource.swift" \
   "$project_root/.build/SettingsAppTestSource.swift" \
   "$project_root/script/test_settings.swift" -o "$project_root/.build/test-settings"
 "$project_root/.build/test-settings" "$project_root"
