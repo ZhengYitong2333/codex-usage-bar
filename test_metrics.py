@@ -21,6 +21,15 @@ class MetricTests(unittest.TestCase):
             with self.subTest(items=items), self.assertRaises(ValueError):
                 settings.validate({'menu_bar_items': items})
 
+    def test_deepseek_balance_can_be_selected_without_a_popup_card(self):
+        balance = {'provider': 'deepseek', 'meter': 'balance'}
+        result = settings.validate({'enabled_sources': ['codex', 'deepseek'],
+                                    'show_deepseek': False, 'menu_bar_items': [balance]})
+        self.assertEqual(result['menu_bar_items'], [balance])
+        self.assertFalse(result['show_deepseek'])
+        self.assertTrue(any(m['provider'] == 'deepseek' and m['quota_label'] == '账户余额'
+                            for m in metrics.catalog(result)))
+
     def test_object_migration_preserves_unknown_fields_and_metrics(self):
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / 'settings.json'

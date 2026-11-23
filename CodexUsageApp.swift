@@ -24,6 +24,7 @@ struct UIModel: Codable, Equatable {
         var reason: String?
         var resetText: String?
         var resetAt: String?
+        var resetsAt: Double?
         var id: String { key }
     }
 
@@ -43,13 +44,7 @@ struct UIModel: Codable, Equatable {
         var id: String { date }
     }
 
-    struct Icon: Codable, Equatable {
-        var labelSize: Double?
-        var valueSize: Double?
-        var weight: String?
-        var width: Double?
-        var valueOffset: Double?
-    }
+    typealias Icon = MenuBarStyle
 
     var tooltip: String
     /// The ChatGPT plan behind the quota, e.g. "pro"; absent for log-only data.
@@ -65,6 +60,14 @@ struct UIModel: Codable, Equatable {
             (headline == nil || window.key != displayedKey)
         }
     }
+    func popupWindows(_ prefs: Preferences) -> [Window] {
+        guard prefs.codex_show_quota else { return [] }
+        return windows.filter {
+            ($0.key == "primary" ? prefs.codex_show_primary : prefs.codex_show_secondary)
+                && ($0.available || $0.status == "待更新")
+        }
+    }
+
     var lowQuota: [String]
     var tokens: Tokens?
     var history: [Day]
@@ -80,6 +83,40 @@ struct UIModel: Codable, Equatable {
     var showOpenCode: Bool
     var icon: Icon?
     var metrics: [MenuBarMetric]?
+    var quotaUpdated: Double?
+
+    mutating func applyPreferences(_ prefs: Preferences) {
+        mode = prefs.display == "used" ? "已用" : "剩余"
+        if let quotaUpdated { stale = Date().timeIntervalSince1970 - quotaUpdated > Double(prefs.stale_minutes * 60) }
+        for index in windows.indices {
+            if let used = windows[index].used {
+                windows[index].amount = prefs.display == "used" ? used : 100 - used
+            }
+            if let reset = windows[index].resetsAt {
+                windows[index].resetText = quotaResetText(reset, countdown: prefs.show_countdown)
+            }
+        }
+        let chosen = windows.first { $0.key == prefs.window && $0.available }
+            ?? windows.first { $0.available }
+        if let chosen, let used = chosen.used {
+            displayedKey = chosen.key
+            headline = Headline(label: chosen.label, mode: mode, amount: prefs.display == "used" ? used : 100 - used,
+                                used: used, remaining: 100 - used)
+        }
+        if var readings = metrics {
+            for index in readings.indices {
+                readings[index].display = prefs.display
+                if readings[index].automatic {
+                    readings[index].used = headline?.used
+                    if let headline { readings[index].label = "Codex · " + headline.label }
+                }
+            }
+            metrics = readings
+        }
+        lowQuota = windows.filter {
+            $0.available && quotaIsLow(used: $0.used, updated: quotaUpdated, reset: $0.resetsAt, preferences: prefs)
+        }.map(\.label)
+    }
 }
 
 struct OpenCodeModel: Codable, Equatable {
@@ -122,6 +159,14 @@ struct OpenCodeModel: Codable, Equatable {
         var id: String { date }
     }
 
+    struct ModelUsage: Codable, Equatable, Identifiable {
+        var id: String
+        var provider: String?
+        var tokens: Int
+        var cost: Double?
+        var share: Double?
+    }
+
     struct Stats: Codable, Equatable {
         var tokens: Tokens
         var total: Int
@@ -133,6 +178,7 @@ struct OpenCodeModel: Codable, Equatable {
         var activeDays: Int
         var streak: Int
         var activity: [Activity]
+        var models: [ModelUsage]?
         var todayText: String?
         var history: [UIModel.Day]?
         var error: String?
@@ -153,6 +199,43 @@ struct OpenCodeModel: Codable, Equatable {
     var updated: Double?
     var error: String?
     var metrics: [MenuBarMetric]?
+
+    mutating func applyPreferences(_ prefs: Preferences) {
+        display = prefs.display
+        if var meters = goMeters {
+            for index in meters.indices {
+                meters[index].amount = prefs.display == "used" ? meters[index].used : meters[index].remaining
+                if let reset = meters[index].resetsAt {
+                    meters[index].resetText = quotaResetText(reset, countdown: prefs.show_countdown)
+                }
+            }
+            goMeters = meters
+        }
+        if var items = budgets {
+            for index in items.indices {
+                if let reset = items[index].resetsAt {
+                    items[index].resetText = quotaResetText(reset, countdown: prefs.show_countdown)
+                }
+            }
+            budgets = items
+        }
+    }
+}
+
+func quotaResetText(_ reset: Double, countdown: Bool, now: Double = Date().timeIntervalSince1970) -> String {
+    guard reset > now else { return "已到重置时间，等待更新" }
+    if !countdown { return "重置于 " + Date(timeIntervalSince1970: reset).formatted(date: .abbreviated, time: .shortened) }
+    let minutes = max(1, Int((reset - now) / 60))
+    if minutes >= 1440 { return "\(minutes / 1440)天\(minutes % 1440 / 60)小时后重置" }
+    if minutes >= 60 { return "\(minutes / 60)小时\(minutes % 60)分后重置" }
+    return "\(minutes)分钟后重置"
+}
+
+func quotaIsLow(used: Double?, updated: Double?, reset: Double?, preferences: Preferences,
+                now: Double = Date().timeIntervalSince1970) -> Bool {
+    guard preferences.low_quota_warning, let used, used.isFinite, let updated,
+          now - updated <= Double(preferences.stale_minutes * 60), reset.map({ $0 > now }) ?? true else { return false }
+    return 100 - used <= Double(preferences.low_quota_threshold)
 }
 
 // MARK: - Data loading
@@ -249,13 +332,33 @@ final class UsageStore: ObservableObject {
     let deepseek = DeepSeekStore()
     private let script: URL
     let settings: AppSettings
+    private var appliedPreferences: Preferences
 
     init(settings: AppSettings? = nil, script: URL = SettingsPayload.script) {
         self.script = script
         self.settings = settings ?? AppSettings()
+        self.appliedPreferences = self.settings.preferences
         // The settings window writes the file; a missed notification still
         // reaches the menu bar through this.
-        self.settings.onChange = { [weak self] in self?.refresh() }
+        self.settings.onChange = { [weak self] in self?.settingsChanged() }
+        deepseek.onChange = { [weak self] in
+            guard let self else { return }
+            self.onModel?(self.model)
+        }
+    }
+
+    private func settingsChanged() {
+        let current = settings.preferences
+        let previous = appliedPreferences
+        appliedPreferences = current
+        model?.applyPreferences(current)
+        opencode?.applyPreferences(current)
+        objectWillChange.send()
+        onModel?(model)
+        if current.needsQuery(comparedTo: previous, provider: "codex") { refreshCodex() }
+        if current.needsQuery(comparedTo: previous, provider: "opencode") { refreshOpenCode() }
+        if current.needsQuery(comparedTo: previous, provider: "claude") { refreshClaude() }
+        if current.needsDeepSeek != previous.needsDeepSeek { deepseek.refresh(enabled: current.needsDeepSeek) }
     }
 
     func refresh() {
@@ -263,7 +366,7 @@ final class UsageStore: ObservableObject {
         refreshCodex()
         refreshOpenCode()
         refreshClaude()
-        deepseek.refresh(enabled: settings.preferences.show_deepseek)
+        deepseek.refresh(enabled: settings.preferences.needsDeepSeek)
     }
 
     private func refreshClaude() {
@@ -282,6 +385,12 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    var deepSeekMetrics: [MenuBarMetric] {
+        settings.catalog.filter { $0.provider == "deepseek" }.map { definition in
+            deepseek.balance?.menuMetric(definition, updated: deepseek.updatedAt) ?? definition
+        }
+    }
+
     var claudeMetrics: [MenuBarMetric] {
         settings.catalog.filter { $0.provider == "claude" }.map { definition in
             var metric = definition
@@ -297,15 +406,33 @@ final class UsageStore: ObservableObject {
         refreshing = true
         let script = self.script
         DispatchQueue.global(qos: .utility).async {
-            let (model, error) = Self.loadCodex(script: script)
+            let (model, error) = Self.loadCodex(script: script) { partial in
+                DispatchQueue.main.async {
+                    guard !self.settings.preferences.needsQuery(comparedTo: preferences, provider: "codex") else { return }
+                    var updated = partial
+                    updated.tokens = self.model?.tokens
+                    updated.history = self.model?.history ?? []
+                    updated.tokensSource = self.model?.tokensSource
+                    updated.tokensNote = self.model?.tokensNote
+                    updated.tokensLabel = self.model?.tokensLabel
+                    updated.applyPreferences(self.settings.preferences)
+                    self.codexQuotaRevision += 1
+                    self.model = updated
+                    self.message = nil
+                    self.onModel?(updated)
+                }
+            }
             DispatchQueue.main.async {
                 self.refreshing = false
-                guard preferences == self.settings.preferences else {
+                guard !self.settings.preferences.needsQuery(comparedTo: preferences, provider: "codex") else {
                     self.refreshCodex()
                     return
                 }
-                if let model {
-                    if model.headline != nil && model.error == nil { self.codexQuotaRevision += 1 }
+                if var model {
+                    model.applyPreferences(self.settings.preferences)
+                    if model.headline != nil && model.error == nil && model.quotaUpdated != self.model?.quotaUpdated {
+                        self.codexQuotaRevision += 1
+                    }
                     self.model = model
                     self.message = nil
                     self.onModel?(model)
@@ -326,11 +453,12 @@ final class UsageStore: ObservableObject {
             let (model, error) = Self.loadOpenCode(script: script)
             DispatchQueue.main.async {
                 self.opencodeRefreshing = false
-                guard preferences == self.settings.preferences else {
+                guard !self.settings.preferences.needsQuery(comparedTo: preferences, provider: "opencode") else {
                     self.refreshOpenCode()
                     return
                 }
-                if let model {
+                if var model {
+                    model.applyPreferences(self.settings.preferences)
                     if model.available && model.error == nil { self.openCodeQuotaRevision += 1 }
                     self.opencode = model
                     self.opencodeMessage = nil
@@ -364,11 +492,11 @@ final class UsageStore: ObservableObject {
         return (nil, "OpenCode 查询失败")
     }
 
-    private nonisolated static func loadCodex(script: URL) -> (UIModel?, String?) {
+    private nonisolated static func loadCodex(script: URL, onQuota: @escaping (UIModel) -> Void) -> (UIModel?, String?) {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [script.path, "--ui-json"]
+        process.arguments = [script.path, "--ui-stream"]
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         do {
@@ -376,19 +504,34 @@ final class UsageStore: ObservableObject {
         } catch {
             return (nil, "无法启动额度查询")
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        var buffer = Data()
+        var latest: UIModel?
+        var publishedQuota = false
+        while true {
+            let chunk = pipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            while let newline = buffer.firstIndex(of: 10) {
+                let line = Data(buffer[..<newline])
+                buffer.removeSubrange(...newline)
+                if let model = try? decoder.decode(UIModel.self, from: line) {
+                    latest = model
+                    if !publishedQuota && model.headline != nil && model.error == nil {
+                        onQuota(model)
+                        publishedQuota = true
+                    }
+                }
+            }
+        }
+        // Accept a complete final record even if the producer omits its trailing newline.
+        if !buffer.isEmpty, let model = try? decoder.decode(UIModel.self, from: buffer) { latest = model }
         process.waitUntilExit()
-        guard process.terminationStatus == 0, !data.isEmpty else {
-            return (nil, "额度查询失败，请稍后重试")
-        }
-        do {
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            return (try decoder.decode(UIModel.self, from: data), nil)
-        } catch {
-            return (nil, "无法解析额度数据")
-        }
+        guard process.terminationStatus == 0 else { return (nil, "额度查询失败，请稍后重试") }
+        return latest.map { ($0, nil) } ?? (nil, "无法解析额度数据")
     }
+
 }
 
 // MARK: - Menu bar icon
@@ -408,39 +551,7 @@ enum StatusIcon {
     }
 
     static func make(values: [MenuBarValue], icon: UIModel.Icon?) -> NSImage {
-        let labelFont = NSFont.systemFont(ofSize: CGFloat(icon?.labelSize ?? 7), weight: .light)
-        let weight: NSFont.Weight = icon?.weight == "semibold" ? .semibold : icon?.weight == "medium" ? .medium : .regular
-        let valueFont = NSFont.systemFont(ofSize: CGFloat(icon?.valueSize ?? 12), weight: weight)
-        let labelAttributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.black, .font: labelFont]
-        let valueAttributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.black, .font: valueFont]
-        // Measure with the stale marker in place so the item does not resize.
-        let labels = values.map(\.label)
-        let widths = zip(labels, values).map { label, value in
-            max(CGFloat(icon?.width ?? 30), ceil(max((label as NSString).size(withAttributes: labelAttributes).width,
-                                                    ((value.value.hasSuffix("!") ? value.value : value.value + "!") as NSString).size(withAttributes: valueAttributes).width)) + 2)
-        }
-        let gap: CGFloat = 8
-        let width = widths.reduce(0, +) + CGFloat(max(0, values.count - 1)) * gap
-        let image = NSImage(size: NSSize(width: max(1, width), height: 22))
-        image.lockFocus()
-        var x: CGFloat = 0
-        for index in values.indices {
-            let label = values[index].label
-            let color = NSColor.black.withAlphaComponent(values[index].stale ? 0.55 : 1)
-            var labelStyle = labelAttributes, valueStyle = valueAttributes
-            labelStyle[.foregroundColor] = color
-            valueStyle[.foregroundColor] = color
-            let value = values[index].value
-            let textWidth = max((label as NSString).size(withAttributes: labelAttributes).width,
-                                (value as NSString).size(withAttributes: valueAttributes).width)
-            let left = x + max(0, (widths[index] - textWidth) / 2)
-            (label as NSString).draw(at: NSPoint(x: left, y: 12), withAttributes: labelStyle)
-            (value as NSString).draw(at: NSPoint(x: left, y: CGFloat(icon?.valueOffset ?? 0)), withAttributes: valueStyle)
-            x += widths[index] + gap
-        }
-        image.unlockFocus()
-        image.isTemplate = true
-        return image
+        MenuBarRenderer.make(values: values, icon: icon)
     }
 
 }
@@ -515,7 +626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func apply(_ model: UIModel?) {
         let values = StatusIcon.values(selected: store.settings.menuBarItems, catalog: store.settings.catalog,
-                                       readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []) + store.claudeMetrics,
+                                       readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []) + store.claudeMetrics + store.deepSeekMetrics,
                                        staleMinutes: store.settings.staleMinutes)
         let prefs = store.settings.preferences
         let icon = UIModel.Icon(labelSize: Double(prefs.label_size), valueSize: Double(prefs.value_size),
@@ -555,9 +666,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = NSHostingController(rootView: PopoverView(
             store: store,
             openID: openID,
-            onHoverChange: { [weak self] rowID, hovering, days, anchor in
+            onHoverChange: { [weak self] rowID, hovering, days, models, anchor in
                 guard let self, self.activePopoverID == openID, self.popover.isShown else { return }
-                self.chartHoverChanged(rowID: rowID, hovering: hovering, days: days, anchor: anchor)
+                self.chartHoverChanged(rowID: rowID, hovering: hovering, days: days,
+                                       models: models, anchor: anchor)
             }
         ))
         if #available(macOS 13.0, *) {
@@ -572,12 +684,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.refresh()
     }
 
-    private func chartHoverChanged(rowID: String, hovering: Bool, days: [UIModel.Day], anchor: NSRect) {
+    private func chartHoverChanged(rowID: String, hovering: Bool, days: [UIModel.Day],
+                                   models: ModelBreakdown?, anchor: NSRect) {
         hoverLog("row hover=\(hovering) days=\(days.count)")
         if hovering && days.count > 1 {
             hoverPresence.rowID = rowID
             cancelHide()
-            showChartPanel(rowID: rowID, days: days, anchor: anchor)
+            showChartPanel(rowID: rowID, days: days, models: models, anchor: anchor)
         } else if hoverPresence.rowID == rowID {
             hoverPresence.leaveRow(rowID)
             scheduleHide()
@@ -605,7 +718,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hideWorkItem = nil
     }
 
-    private func showChartPanel(rowID: String, days: [UIModel.Day], anchor: NSRect) {
+    private func showChartPanel(rowID: String, days: [UIModel.Day],
+                                models: ModelBreakdown?, anchor: NSRect) {
         hoverLog("showChartPanel days=\(days.count) panel=\(chartPanel != nil)")
         guard days.count > 1,
               let popoverWindow = popover.contentViewController?.view.window else { return }
@@ -625,6 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             chartPanel = panel
         }
         if chartPanelState.days != days { chartPanelState.days = days }
+        if chartPanelState.models != models { chartPanelState.models = models }
         let hidden = !panel.isVisible
         let switchedRow = chartPanelAnchorID != rowID
         // Repeated enters/data updates must not cancel an in-flight entrance.
@@ -845,6 +960,13 @@ private final class SectionDrag: ObservableObject {
     }
 }
 
+struct ModelBreakdown: Equatable {
+    var days: Int
+    var models: [OpenCodeModel.ModelUsage]
+}
+
+typealias ChartHoverHandler = (String, Bool, [UIModel.Day], ModelBreakdown?, NSRect) -> Void
+
 @MainActor
 struct PopoverView: View {
     @ObservedObject var store: UsageStore
@@ -853,7 +975,7 @@ struct PopoverView: View {
     @AppStorage("providerCardOrder") private var savedOrder = ""
     let openID: UUID
     var animateBar = true
-    var onHoverChange: ((String, Bool, [UIModel.Day], NSRect) -> Void)?
+    var onHoverChange: ChartHoverHandler?
 
     var body: some View {
         let maximumHeight = max(120, min(680, (NSScreen.main?.visibleFrame.height ?? 800) - 140))
@@ -928,13 +1050,13 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 13) {
                 ProviderCardTitle(title: "Claude 额度")
                 if let report = store.claude, let first = report.windows.first {
-                    let display = store.settings.preferences.claude_display
+                    let display = store.settings.preferences.display
                     let mode = display == "used" ? "已用" : "剩余"
                     let amount = first.amount(display: display)
                     QuotaGauge(label: first.label, mode: mode, amount: amount, fraction: amount / 100,
                                format: .percent, animate: animateBar).id(report.updated)
                     if let reset = first.reset {
-                        Text("\(Date(timeIntervalSince1970: reset).formatted(date: .abbreviated, time: .shortened)) 重置")
+                        Text(quotaResetText(reset, countdown: store.settings.preferences.show_countdown))
                             .font(.system(size: 10.5)).foregroundStyle(.tertiary)
                     }
                     ForEach(report.windows.dropFirst()) { window in
@@ -944,6 +1066,10 @@ struct PopoverView: View {
                             Text("\(mode) \(Int(window.amount(display: display).rounded()))%").monospacedDigit()
                         }.font(.system(size: 11.5)).foregroundStyle(.secondary)
                     }
+                    let low = report.windows.filter {
+                        quotaIsLow(used: $0.used, updated: report.updated, reset: $0.reset, preferences: store.settings.preferences)
+                    }.map(\.label)
+                    if !low.isEmpty { LowQuotaNotice(labels: low) }
                     if let stamp = report.updated {
                         Text("更新于 \(Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption).foregroundStyle(.secondary)
@@ -983,21 +1109,27 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 13) {
             header
             if let model = store.model {
+                let prefs = store.settings.preferences
+                let windows = model.popupWindows(prefs)
+                let chosen = windows.first { $0.key == prefs.window && $0.available }
+                    ?? windows.first { $0.available }
                 VStack(alignment: .leading, spacing: 8) {
-                    if let headline = model.headline {
-                        quotaBlock(headline, window: displayedWindow(model))
-                    } else if model.detailWindows.isEmpty {
+                    if let chosen, let amount = chosen.amount, let used = chosen.used {
+                        quotaBlock(UIModel.Headline(label: chosen.label, mode: model.mode, amount: amount,
+                                                    used: used, remaining: 100 - used), window: chosen)
+                    } else if prefs.codex_show_quota && (prefs.codex_show_primary || prefs.codex_show_secondary) && windows.isEmpty {
                         Text("暂无额度数据")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(model.detailWindows) { other in
+                    ForEach(windows.filter { $0.key != chosen?.key }) { other in
                         otherWindow(other, mode: model.mode)
                     }
-                    if !model.lowQuota.isEmpty {
+                    let lowQuota = model.lowQuota.filter { label in windows.contains { $0.label == label } }
+                    if !lowQuota.isEmpty {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                            Text("\(model.lowQuota.joined(separator: "、"))剩余额度偏低")
+                            Text("\(lowQuota.joined(separator: "、"))剩余额度偏低")
                         }
                         .font(.system(size: 10.5))
                         .foregroundStyle(.orange)
@@ -1056,10 +1188,6 @@ struct PopoverView: View {
         }
     }
 
-    private func displayedWindow(_ model: UIModel) -> UIModel.Window? {
-        model.windows.first(where: { $0.key == model.displayedKey })
-    }
-
     private func quotaBlock(_ headline: UIModel.Headline, window: UIModel.Window?) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             QuotaGauge(label: headline.label, mode: headline.mode, amount: headline.amount,
@@ -1092,11 +1220,12 @@ struct PopoverView: View {
     }
 
     private func summary(_ model: UIModel) -> some View {
-        UsageSummaryView(tokensText: model.tokens?.text, tokensLabel: model.tokens?.label,
+        UsageSummaryView(tokensText: store.settings.preferences.show_tokens ? model.tokens?.text : nil, tokensLabel: model.tokens?.label,
                          updated: model.updated,
-                         stale: model.stale, history: model.history, source: model.tokensSource,
+                         stale: model.stale, history: store.settings.preferences.show_tokens ? model.history : [], source: model.tokensSource,
                          note: "额度来源：\(model.source)。" + (model.tokensNote ?? "本机日志估算，按本机时区统计。")) { hovering, anchor in
-            onHoverChange?(openID.uuidString + "-codex", hovering, model.history, anchor)
+            onHoverChange?(openID.uuidString + "-codex", hovering,
+                           store.settings.preferences.show_tokens ? model.history : [], nil, anchor)
         }
     }
 
@@ -1293,6 +1422,7 @@ struct HoverTracking: NSViewRepresentable {
 
 final class ChartPanelState: ObservableObject {
     @Published var days: [UIModel.Day] = []
+    @Published var models: ModelBreakdown?
     @Published var presentationID = UUID()
     let dayHover = DayHoverState()
 }
@@ -1323,7 +1453,7 @@ struct ChartPanelView: View {
     let onHover: (Bool) -> Void
 
     var body: some View {
-        UsageChartCard(days: state.days, hover: state.dayHover)
+        UsageChartCard(days: state.days, models: state.models, hover: state.dayHover)
             .id(state.presentationID)
             .frame(width: UsageChartPanel.size.width, height: UsageChartPanel.size.height)
             .contentShape(Rectangle())
@@ -1384,20 +1514,28 @@ struct LoginRow: View {
     }
 }
 
+struct LowQuotaNotice: View {
+    let labels: [String]
+    var body: some View {
+        Label(labels.joined(separator: "、") + "剩余额度偏低", systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 10.5)).foregroundStyle(.orange)
+    }
+}
+
 // MARK: - OpenCode card
 
 struct OpenCodeCard: View {
     @ObservedObject var store: UsageStore
     let openID: UUID
     var animateBar = true
-    var onHoverChange: ((String, Bool, [UIModel.Day], NSRect) -> Void)?
+    var onHoverChange: ChartHoverHandler?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             header
             if let model = store.opencode, model.available {
                 quota(model)
-                if let stats = model.stats {
+                if store.settings.preferences.show_tokens, let stats = model.stats {
                     statsView(stats, model: model)
                 }
             } else if store.opencodeRefreshing && store.opencode == nil {
@@ -1462,6 +1600,11 @@ struct OpenCodeCard: View {
                 }
                 .font(.system(size: 10.5))
                 .foregroundStyle(.orange)
+            } else {
+                let low = meters.filter {
+                    quotaIsLow(used: $0.used, updated: model.updated, reset: $0.resetsAt, preferences: store.settings.preferences)
+                }.map(\.label)
+                if !low.isEmpty { LowQuotaNotice(labels: low) }
             }
         } else if let budgets = model.budgets, let primary = budgets.first {
             VStack(alignment: .leading, spacing: 7) {
@@ -1528,11 +1671,13 @@ struct OpenCodeCard: View {
         formatter.dateFormat = "HH:mm"
         let updated = model.updated.map { formatter.string(from: Date(timeIntervalSince1970: $0)) } ?? "—"
         let history = stats.history ?? []
+        let note = stats.error ?? "近 \(model.days ?? 7) 日合计：\(stats.totalText) tokens · "
+            + statsSubtitle(stats) + modelNote(stats)
         return UsageSummaryView(tokensText: stats.todayText ?? "—", updated: updated,
                                 stale: model.updated.map { Date().timeIntervalSince1970 - $0 > Double(store.settings.staleMinutes * 60) } ?? false,
-                                history: history, source: "本机统计",
-                                note: stats.error ?? "近 \(model.days ?? 7) 日合计：\(stats.totalText) tokens · \(statsSubtitle(stats))") { hovering, anchor in
-            onHoverChange?(openID.uuidString + "-opencode", hovering, history, anchor)
+                                history: history, source: "本机统计", note: note) { hovering, anchor in
+            onHoverChange?(openID.uuidString + "-opencode", hovering, history,
+                           ModelBreakdown(days: model.days ?? 7, models: stats.models ?? []), anchor)
         }
     }
 
@@ -1545,6 +1690,13 @@ struct OpenCodeCard: View {
         parts.append("\(stats.activeDays) 天活跃")
         parts.append("连续 \(stats.streak) 天")
         return parts.joined(separator: " · ")
+    }
+
+    private func modelNote(_ stats: OpenCodeModel.Stats) -> String {
+        guard let models = stats.models, !models.isEmpty else { return "" }
+        let top = models.prefix(5).map { "\($0.id) \(Int(($0.share ?? 0).rounded()))%" }
+        let rest = models.count > top.count ? " 等 \(models.count) 个" : ""
+        return " · 模型：" + top.joined(separator: "、") + rest
     }
 
     private func budgetFraction(_ budget: OpenCodeModel.Budget, display: String?) -> Double {
@@ -1650,6 +1802,7 @@ final class DayHoverState: ObservableObject {
 
 struct UsageChartCard: View {
     let days: [UIModel.Day]
+    var models: ModelBreakdown?
     @ObservedObject var hover: DayHoverState
     @StateObject private var animator = ChartAnimator()
 
@@ -1676,6 +1829,12 @@ struct UsageChartCard: View {
             if let index = hover.index, days.indices.contains(index) {
                 let day = days[index]
                 Text(dayDetail(day))
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } else if let models, !models.models.isEmpty {
+                Text(modelBreakdown)
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1757,6 +1916,21 @@ struct UsageChartCard: View {
             return "输入 \(compactTokens(input)) · 输出 \(compactTokens(output)) · 总计 \(day.text)"
         }
         return "总计 \(day.text) tokens · 接口未提供输入 / 输出拆分"
+    }
+
+    /// One line so the panel keeps its height: the two largest models.
+    private var modelBreakdown: String {
+        guard let models else { return "" }
+        let top = models.models.prefix(2).map { entry in
+            "\(shortModelName(entry.id)) \(Int((entry.share ?? 0).rounded()))%"
+        }
+        var text = "\(models.days)日模型 " + top.joined(separator: " · ")
+        if models.models.count > top.count { text += " · 等 \(models.models.count) 个" }
+        return text
+    }
+
+    private func shortModelName(_ id: String) -> String {
+        id.count > 14 ? String(id.prefix(13)) + "…" : id
     }
 
 }

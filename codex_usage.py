@@ -120,7 +120,7 @@ def collect(home, now, tail_only=False):
             'skipped_files': skipped, 'refreshed_at': now}
 
 
-def collect_usage(home, local_only=False):
+def collect_usage(home, local_only=False, on_quota=None, include_tokens=True):
     now = dt.datetime.now().timestamp()
     data = {'latest': None, 'today': dict.fromkeys(
         ('input_tokens', 'cached_input_tokens', 'output_tokens', 'total_tokens'), 0),
@@ -139,7 +139,9 @@ def collect_usage(home, local_only=False):
             data['auth_required'] = True
         except quota_api.QuotaQueryError as error:
             data['quota_error'] = str(error)
-        if not data.get('auth_required'):
+        if on_quota is not None and data['latest'] is not None:
+            on_quota(data)
+        if include_tokens and not data.get('auth_required'):
             try:
                 daily = quota_api.query_usage(home)
                 data.update(account_tokens(daily, now))
@@ -148,9 +150,9 @@ def collect_usage(home, local_only=False):
                 account = True
             except (quota_api.QuotaQueryError, ValueError):
                 data['tokens_note'] = '账户 token 接口暂不可用，已回退到本机日志估算。'
-    # The account API covers the token history, so the local rollouts only have
-    # to provide the quota fallback; that does not need a full scan.
-    local = collect(home, now, tail_only=account)
+    # Scan logs only for missing quota or usage; quota-only fallback needs file tails.
+    needs_local = data['latest'] is None or (include_tokens and not account)
+    local = collect(home, now, tail_only=account or not include_tokens) if needs_local else {}
     if not account:
         data['today'] = local.get('today', data['today'])
         data['history'] = local.get('history', [])
@@ -283,6 +285,7 @@ def ui_model(data, settings=None):
         'plan': plan,
         'icon_value': '—',
         'stale': False,
+        'quota_updated': latest.get('timestamp') if latest else None,
         'displayed_key': None,
         'headline': None,
         'windows': [],
@@ -355,6 +358,7 @@ def ui_model(data, settings=None):
                 'status': None, 'reason': None, 'reset_text': None, 'reset_at': None,
             }
             reset = (window or {}).get('resets_at')
+            entry['resets_at'] = reset if number(reset) else None
             if value is None:
                 entry['status'] = '待更新' if text == '待更新' else '未提供'
                 if entry['status'] == '未提供':
@@ -448,6 +452,7 @@ def main():
     parser.add_argument('--defaults', action='store_true', help='配合 --get-settings 读取默认设置')
     parser.add_argument('--save-settings', action='store_true')
     parser.add_argument('--ui-json', action='store_true')
+    parser.add_argument('--ui-stream', action='store_true', help='先输出额度，再输出含用量的完整结果（JSON Lines）')
     parser.add_argument('--opencode-json', action='store_true')
     parser.add_argument('--metrics', action='store_true', help='输出菜单栏指标及当前读数')
     parser.add_argument('--catalog', action='store_true', help='配合 --metrics 只读取指标定义')
@@ -479,11 +484,18 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
     if args.available_windows:
-        data = collect_usage(args.codex_home, local_only=args.local_only)
+        data = collect_usage(args.codex_home, local_only=args.local_only, include_tokens=False)
         print(json.dumps(available_windows(data), ensure_ascii=False))
         return
     settings = preferences.read()
-    data = collect_usage(args.codex_home, local_only=args.local_only)
+    def emit_quota(data):
+        print(json.dumps(ui_model(data, {**settings, 'show_tokens': False}), ensure_ascii=False), flush=True)
+    data = collect_usage(args.codex_home, local_only=args.local_only,
+                         on_quota=emit_quota if args.ui_stream else None,
+                         include_tokens=settings['show_tokens'] if (args.ui_json or args.ui_stream) else True)
+    if args.ui_stream:
+        print(json.dumps(ui_model(data, settings), ensure_ascii=False), flush=True)
+        return
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return

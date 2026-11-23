@@ -14,6 +14,7 @@ CATALOG = [
     dict(provider='opencode', meter='rolling', label=f'OpenCode · {FIVE_HOUR}', short_label='OpenCode'),
     dict(provider='opencode', meter='weekly', label=f'OpenCode · {WEEKLY}', short_label='OpenCode 周'),
     dict(provider='opencode', meter='monthly', label=f'OpenCode · {MONTHLY}', short_label='OpenCode 月'),
+    dict(provider='deepseek', meter='balance', label='DeepSeek · 余额', short_label='DeepSeek'),
     dict(provider='claude', meter='five_hour', label=f'Claude · {FIVE_HOUR}', short_label='Claude 5h'),
     dict(provider='claude', meter='seven_day', label=f'Claude · {WEEKLY}', short_label='Claude 周'),
 ]
@@ -61,9 +62,9 @@ def selection(items, allow_unknown=False):
 def catalog(settings=None):
     settings = settings or {}
     return [{**item, 'automatic': item.get('automatic', False), 'used': None, 'updated': None,
-             'quota_label': QUOTA_LABELS.get(item['meter']),
-             'display_key': 'display' if item['provider'] == 'codex' else item['provider'] + '_display',
-             'display': settings.get('display' if item['provider'] == 'codex' else item['provider'] + '_display', 'remaining')}
+             'quota_label': '账户余额' if item['provider'] == 'deepseek' else QUOTA_LABELS.get(item['meter']),
+             'display_key': 'display',
+             'display': settings.get('display', 'remaining')}
             for item in CATALOG]
 
 

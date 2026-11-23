@@ -56,7 +56,37 @@ struct HoverTests {
         let store = UsageStore(settings: settings)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let modelData = try Data(contentsOf: root.appendingPathComponent(".build/opencode-model-fixture.json"))
+        let modelFixture = try decoder.decode(OpenCodeModel.self, from: modelData)
+        assert(modelFixture.stats?.models?.map(\.share) == [65, 30, 5])
+        assert(modelFixture.stats?.models?.first?.provider == "example")
+        // Older installed helpers omit models; upgrading the app must still decode them.
+        var legacy = try JSONSerialization.jsonObject(with: modelData) as! [String: Any]
+        var legacyStats = legacy["stats"] as! [String: Any]
+        legacyStats.removeValue(forKey: "models")
+        legacy["stats"] = legacyStats
+        let oldModel = try decoder.decode(OpenCodeModel.self, from: JSONSerialization.data(withJSONObject: legacy))
+        assert(oldModel.stats?.models == nil)
+        chartState.models = ModelBreakdown(days: modelFixture.days!, models: modelFixture.stats!.models!)
         var fixture = try decoder.decode(UIModel.self, from: Data(contentsOf: root.appendingPathComponent(".build/scroll-fixture.json")))
+        var projected = fixture
+        var changedPreferences = payload.settings
+        changedPreferences.display = "used"
+        changedPreferences.window = "secondary"
+        projected.applyPreferences(changedPreferences)
+        assert(projected.headline?.amount == 30 && projected.displayedKey == "secondary")
+        assert(projected.metrics?.first(where: \.automatic)?.used == 30,
+               "Automatic menu metric must follow the newly selected main quota without a fetch")
+        var popupPrefs = payload.settings
+        assert(projected.popupWindows(popupPrefs).map(\.key) == ["primary", "secondary"])
+        popupPrefs.codex_show_primary = false
+        assert(projected.popupWindows(popupPrefs).map(\.key) == ["secondary"])
+        assert(projected.metrics?.first(where: \.automatic)?.used == 30)
+        popupPrefs.codex_show_secondary = false
+        assert(projected.popupWindows(popupPrefs).isEmpty)
+        popupPrefs.codex_show_primary = true
+        popupPrefs.codex_show_quota = false
+        assert(projected.popupWindows(popupPrefs).isEmpty)
         store.model = fixture
         for mainKey in ["primary", "secondary"] {
             fixture.displayedKey = mainKey
@@ -89,6 +119,11 @@ struct HoverTests {
             }
             row.layoutSubtreeIfNeeded()
             chart.layoutSubtreeIfNeeded()
+            assert(chart.fittingSize.height <= UsageChartPanel.size.height)
+            if let bitmap = chart.bitmapImageRepForCachingDisplay(in: chart.bounds) {
+                chart.cacheDisplay(in: chart.bounds, to: bitmap)
+                try? bitmap.representation(using: .png, properties: [:])?.write(to: root.appendingPathComponent(".build/chart-models.png"))
+            }
             let rows = trackingViews(in: row).filter { $0.debugTag == "row" }
             let panels = trackingViews(in: chart).filter { $0.debugTag == "panel" }
             assert(rows.count == 1 && panels.count == 1)

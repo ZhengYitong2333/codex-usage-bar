@@ -15,9 +15,16 @@ build_app() {
   mkdir -p "$bundle/Contents/MacOS"
   local flags=(-O)
   if [[ "$mode" == --debug ]]; then flags+=(-D DEBUG); fi
-  flags+=("$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/ClaudeUsage.swift")
+  flags+=("$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/ClaudeUsage.swift" "$project_root/MenuBarRenderer.swift")
+  if [[ "$source" == SettingsApp.swift ]]; then
+    flags+=("$project_root/SettingsStore.swift" "$project_root/SettingsView.swift" "$project_root/SourceAccountSettings.swift" "$project_root/SettingsWindowLifecycle.swift")
+  fi
   xcrun swiftc "${flags[@]}" -parse-as-library -target "$target" -module-cache-path "$build_dir/module-cache" \
     "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/$source" -o "$bundle/Contents/MacOS/$executable"
+  if [[ "$source" == SettingsApp.swift ]]; then
+    mkdir -p "$bundle/Contents/Resources"
+    /usr/bin/ditto "$project_root/Resources/Brands" "$bundle/Contents/Resources/Brands"
+  fi
   cp "$project_root/$plist" "$bundle/Contents/Info.plist"
   /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1
 }

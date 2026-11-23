@@ -17,6 +17,9 @@ struct MenuBarMetric: Codable, Equatable, Identifiable {
     var display: String
     var used: Double?
     var updated: Double?
+    var balanceAmount: String?
+    var balanceCurrency: String?
+    var isBalance: Bool { provider == "deepseek" && meter == "balance" }
     var id: MetricID { MetricID(provider: provider, meter: meter) }
 
     static func selection(_ selected: [MetricID], metric: Self, enabled: Bool, catalog: [Self]) -> [MetricID] {
@@ -32,6 +35,7 @@ struct MenuBarMetric: Codable, Equatable, Identifiable {
     }
 
     func reading(used: Double?, display: String, stale: Bool = false) -> MenuBarValue {
+        if isBalance { return balanceReading(stale: stale) }
         let mode = display == "used" ? "已用" : "剩余"
         let value = used.flatMap { used -> String? in
             guard used.isFinite else { return nil }
@@ -42,6 +46,24 @@ struct MenuBarMetric: Codable, Equatable, Identifiable {
                             tooltip: label + (value.map { "：\(mode) " + $0 } ?? "：暂无数据")
                                 + (stale ? "（记录已过时）" : ""))
     }
+
+    private func balanceReading(stale: Bool) -> MenuBarValue {
+        guard let amount = balanceAmount, let number = Double(amount), number.isFinite,
+              let currency = balanceCurrency, !currency.isEmpty else {
+            return MenuBarValue(label: shortLabel, value: "—", tooltip: label + "：暂无数据，请在 DeepSeek 设置中检查账户")
+        }
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 2
+        let text = formatter.string(from: NSDecimalNumber(string: amount)) ?? amount
+        let symbol = currency == "CNY" ? "¥" : currency == "USD" ? "$" : currency + " "
+        return MenuBarValue(label: shortLabel, value: symbol + text + (stale ? "!" : ""), stale: stale,
+                            tooltip: label + "：" + amount + " " + currency + (stale ? "（记录已过时）" : ""))
+    }
+
 }
 
 struct MenuBarValue: Equatable {

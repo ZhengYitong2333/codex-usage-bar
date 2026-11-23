@@ -166,3 +166,62 @@ class ProviderSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings.validate({'opencode_days': 7.0})
         self.assertEqual(settings.validate({'opencode_days': 30})['opencode_days'], 30)
+
+
+class UnifiedSettingsTests(unittest.TestCase):
+    def test_removing_source_also_removes_its_future_metrics(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / 'settings.json'
+            config.write_text(json.dumps({
+                'enabled_sources': ['codex', 'opencode'], 'show_opencode': True, 'show_deepseek': False,
+                'menu_bar_items': ['codex', {'provider': 'opencode', 'meter': 'future'}]}))
+            result = settings.save({'enabled_sources': ['codex'], 'show_opencode': False,
+                                    'menu_bar_items': ['codex']}, config)
+            self.assertEqual(result['menu_bar_items'], [{'provider': 'codex', 'meter': 'auto'}])
+
+    def test_membership_migrates_cards_and_menu_only_sources(self):
+        result = settings.validate({'show_opencode': True, 'menu_bar_items': [
+            {'provider': 'claude', 'meter': 'seven_day'}]})
+        self.assertEqual(result['enabled_sources'], ['codex', 'opencode', 'claude'])
+        self.assertFalse(result['show_claude'])
+
+    def test_global_settings_override_legacy_aliases(self):
+        result = settings.validate({'display': 'used', 'opencode_display': 'remaining',
+                                    'claude_display': 'remaining', 'show_tokens': False,
+                                    'opencode_show_stats': True})
+        self.assertEqual(result['opencode_display'], 'used')
+        self.assertEqual(result['claude_display'], 'used')
+        self.assertFalse(result['opencode_show_stats'])
+        self.assertTrue(all(item['display'] == 'used' and item['display_key'] == 'display'
+                            for item in metrics.catalog(result)))
+
+    def test_sources_enforce_membership_and_keep_unknown_existing_sources(self):
+        for changes in ({'enabled_sources': []}, {'enabled_sources': ['codex', 'codex']},
+                        {'enabled_sources': ['opencode']},
+                        {'enabled_sources': ['codex'], 'menu_bar_items': ['opencode_weekly']}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                settings.validate(changes)
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / 'settings.json'
+            config.write_text(json.dumps({'enabled_sources': ['codex', 'future'], 'show_deepseek': False,
+                                          'future_setting': 42}))
+            updated = settings.save({'enabled_sources': ['codex']}, config)
+            self.assertEqual(updated['enabled_sources'], ['codex', 'future'])
+            self.assertEqual(updated['future_setting'], 42)
+            with self.assertRaises(ValueError):
+                settings.save({'enabled_sources': ['codex', 'invented']}, config)
+
+    def test_source_removal_is_one_validated_transaction(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / 'settings.json'
+            settings.save({'enabled_sources': ['codex', 'opencode'], 'show_opencode': True,
+                           'opencode_cli': '/example/opencode', 'menu_bar_items': ['codex', 'opencode_weekly']}, config)
+            result = settings.save({'enabled_sources': ['opencode'], 'show_codex': False,
+                                    'menu_bar_items': ['opencode_weekly']}, config)
+            self.assertEqual(result['enabled_sources'], ['opencode'])
+            self.assertEqual(result['opencode_cli'], '/example/opencode')
+            self.assertFalse(result['show_codex'])
+            before = config.read_text()
+            with self.assertRaises(ValueError):
+                settings.save({'enabled_sources': []}, config)
+            self.assertEqual(config.read_text(), before)

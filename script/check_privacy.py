@@ -16,6 +16,12 @@ patterns = {
 }
 failures = []
 count = 0
+artwork = 0
+brand_artwork = {
+    'Resources/Brands/' + name for name in (
+        'codex-light.png', 'codex-dark.png', 'opencode-light.png',
+        'opencode-dark.png', 'deepseek.ico', 'claude.ico')
+}
 for entry in filter(None, tracked):
     metadata, name = entry.split('\t', 1)
     path = Path(name)
@@ -26,7 +32,15 @@ for entry in filter(None, tracked):
         failures.append((name, 'Symlink requires manual review'))
         continue
     try:
-        content = subprocess.check_output(['git', 'show', ':' + name], cwd=root).decode('utf-8')
+        data = subprocess.check_output(['git', 'show', ':' + name], cwd=root)
+        if name in brand_artwork:
+            signature = b'\x89PNG\r\n\x1a\n' if path.suffix == '.png' else b'\x00\x00\x01\x00'
+            if not data.startswith(signature):
+                failures.append((name, 'Invalid brand artwork format'))
+            else:
+                artwork += 1
+            continue
+        content = data.decode('utf-8')
     except (UnicodeError, OSError, subprocess.CalledProcessError):
         failures.append((name, 'Non-source or unreadable file'))
         continue
@@ -40,4 +54,4 @@ if failures:
     raise SystemExit(1)
 if count == 0:
     raise SystemExit('No tracked files to inspect; stage the intended source first.')
-print(f'Privacy check passed: {count} source files; no matching private-data patterns.')
+print(f'Privacy check passed: {count} source files, {artwork} bundled brand images; no matching private-data patterns.')

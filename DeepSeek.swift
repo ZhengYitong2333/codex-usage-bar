@@ -75,6 +75,16 @@ struct DeepSeekBalance: Decodable {
     let isAvailable: Bool?
     let balanceInfos: [Row]?
     let error: String?
+
+    func menuMetric(_ definition: MenuBarMetric, updated: Date?) -> MenuBarMetric {
+        var metric = definition
+        // The API can return separate currencies; never add different currencies together.
+        let row = balanceInfos?.first { $0.currency == "CNY" } ?? balanceInfos?.first
+        metric.balanceAmount = error == nil ? row?.totalBalance : nil
+        metric.balanceCurrency = row?.currency
+        metric.updated = updated?.timeIntervalSince1970
+        return metric
+    }
 }
 
 @MainActor
@@ -83,6 +93,7 @@ final class DeepSeekStore: ObservableObject {
     @Published private(set) var message: String?
     @Published private(set) var loading = false
     @Published private(set) var configured = false
+    var onChange: (() -> Void)?
     private(set) var updatedAt: Date?
     private(set) var balanceRevision = 0
     private var generation = 0
@@ -145,6 +156,7 @@ final class DeepSeekStore: ObservableObject {
                 }
                 self.balance = model
                 self.message = errorMessage
+                self.onChange?()
             }
         }
     }
@@ -156,6 +168,7 @@ final class DeepSeekStore: ObservableObject {
         updatedAt = nil
         message = nil
         configured = false
+        onChange?()
     }
 
     func migrateLegacyKey() -> Bool {

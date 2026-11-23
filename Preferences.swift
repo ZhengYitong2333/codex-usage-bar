@@ -1,6 +1,7 @@
 import Foundation
 
 struct Preferences: Codable, Equatable {
+    var enabled_sources = ["codex"]
     var refresh_minutes = 5
     var window = "primary"
     var display = "remaining"
@@ -15,6 +16,9 @@ struct Preferences: Codable, Equatable {
     var low_quota_warning = false
     var low_quota_threshold = 20
     var show_codex = true
+    var codex_show_quota = true
+    var codex_show_primary = true
+    var codex_show_secondary = true
     var show_claude = false
     var claude_display = "remaining"
     var show_deepseek = false
@@ -31,13 +35,42 @@ struct Preferences: Codable, Equatable {
     var opencode_cli = ""
     var menu_bar_items: [MetricID] = [.init(provider: "codex", meter: "auto")]
 
+    var needsDeepSeek: Bool { show_deepseek || menu_bar_items.contains { $0.provider == "deepseek" } }
+
     static func decode(_ data: Data) throws -> Self {
         try JSONDecoder().decode(Self.self, from: data)
     }
 
     func displayMode(for metric: MenuBarMetric) -> String {
+        if ["codex", "opencode", "claude"].contains(metric.provider) { return display }
         let object = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self))) as? [String: Any]
         return object?[metric.displayKey] as? String ?? metric.display
+    }
+
+    mutating func syncSharedSettings() {
+        opencode_display = display
+        claude_display = display
+        opencode_show_stats = show_tokens
+    }
+
+    func needsQuery(comparedTo old: Self, provider: String) -> Bool {
+        let selected = Set(menu_bar_items.map(\.provider))
+        let oldSelected = Set(old.menu_bar_items.map(\.provider))
+        switch provider {
+        case "codex":
+            return (show_codex && !old.show_codex) || (selected.contains(provider) && !oldSelected.contains(provider))
+                || (show_tokens && !old.show_tokens)
+        case "opencode":
+            return (show_opencode && !old.show_opencode) || (selected.contains(provider) && !oldSelected.contains(provider))
+                || opencode_cli != old.opencode_cli || opencode_days != old.opencode_days
+                || show_tokens != old.show_tokens || opencode_show_cost != old.opencode_show_cost
+                || opencode_show_go != old.opencode_show_go || opencode_show_rolling != old.opencode_show_rolling
+                || opencode_show_weekly != old.opencode_show_weekly || opencode_show_monthly != old.opencode_show_monthly
+        case "claude":
+            return (show_claude && !old.show_claude) || (selected.contains(provider) && !oldSelected.contains(provider))
+        case "deepseek": return needsDeepSeek && !old.needsDeepSeek
+        default: return false
+        }
     }
 
     func changes(from saved: Self) throws -> Data {

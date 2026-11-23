@@ -34,6 +34,17 @@ enum MenuBarTests {
         assert(stale.value == "18%!" && stale.tooltip.contains("已过时"))
         assert(Set(catalog.map(\.shortLabel)).count == catalog.count)
         assert(catalog.first { $0.provider == "opencode" && $0.meter == "rolling" }?.shortLabel == "OpenCode")
+        var balance = catalog.first { $0.isBalance }!
+        assert(balance.reading(used: 18, display: "used").value == "—")
+        balance.balanceAmount = "123.4567"; balance.balanceCurrency = "CNY"
+        assert(balance.reading(used: nil, display: "remaining").value == "¥123.46")
+        assert(balance.reading(used: nil, display: "used").value == "¥123.46")
+        assert(balance.reading(used: nil, display: "used", stale: true).value == "¥123.46!")
+        assert(balance.reading(used: nil, display: "used").tooltip.contains("123.4567 CNY"))
+        balance.balanceAmount = "0"; balance.balanceCurrency = "USD"
+        assert(balance.reading(used: nil, display: "remaining").value == "$0.00")
+        balance.balanceAmount = "nan"
+        assert(balance.reading(used: nil, display: "remaining").value == "—")
         let future = try decoder.decode(MenuBarMetric.self, from: Data("""
         {"provider":"future","meter":"daily","label":"新指标","short_label":"新", "automatic":false,
          "display_key":"future_display", "display":"used", "used":20}

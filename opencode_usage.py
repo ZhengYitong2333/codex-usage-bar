@@ -498,6 +498,34 @@ def count(value, default=0):
     return int(value)
 
 
+def model_usage(items, total):
+    """Per-model tokens, largest first; unusable entries are dropped."""
+    result = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        ref = item.get('model')
+        if not isinstance(ref, dict):
+            continue
+        identifier = ref.get('id')
+        if not isinstance(identifier, str) or not identifier:
+            continue
+        try:
+            value = token_counts(item)['tokens']
+        except OpenCodeError:
+            continue
+        provider = ref.get('providerID')
+        result.append({
+            'id': identifier,
+            'provider': provider if isinstance(provider, str) and provider else None,
+            'tokens': value,
+            'cost': float(item['cost']) if number(item.get('cost')) else None,
+            'share': round(value / total * 100, 1) if total > 0 else 0.0,
+        })
+    result.sort(key=lambda entry: entry['tokens'], reverse=True)
+    return result
+
+
 def normalize(stats, limits, days, display, now,
               show_go=True, show_rolling=True, show_weekly=True, show_monthly=True,
               show_stats=True, show_cost=True):
@@ -541,6 +569,7 @@ def normalize(stats, limits, days, display, now,
             'active_days': count(stats.get('activeDays')),
             'streak': count(stats.get('streak')),
             'activity': activity,
+            'models': model_usage(stats.get('models'), total),
         },
         'updated': time.time(),
         'error': None,
@@ -568,6 +597,8 @@ def normalize(stats, limits, days, display, now,
                 result['budgets'].append(entry)
     if not show_cost and result['stats']:
         result['stats']['cost'] = None
+        for entry in result['stats']['models']:
+            entry['cost'] = None
     if not show_stats:
         result['stats'] = None
     return result

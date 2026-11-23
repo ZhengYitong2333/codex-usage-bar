@@ -609,3 +609,52 @@ class LocalServiceStatsTests(unittest.TestCase):
             result = opencode_usage.query()
         self.assertEqual(result['stats']['error'], '未找到 OpenCode CLI')
         self.assertEqual(result['stats']['history'], [])
+
+
+class OpenCodeModelUsageTests(unittest.TestCase):
+    def test_models_are_sorted_shared_and_sanitized(self):
+        stats = {
+            'tokens': {'input': 100, 'output': 0, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}},
+            'models': [
+                {'model': {'id': 'small', 'providerID': 'opencode-go'},
+                 'tokens': {'input': 25}, 'cost': 0.1},
+                {'model': {'id': 'big'}, 'tokens': {'input': 75}, 'cost': 0.2},
+                {'model': {'id': ''}}, {'model': 'bad'}, 'bad',
+            ],
+        }
+        models = opencode_usage.normalize(stats, None, 7, 'remaining', now=1)['stats']['models']
+        self.assertEqual([entry['id'] for entry in models], ['big', 'small'])
+        self.assertEqual([entry['share'] for entry in models], [75.0, 25.0])
+        self.assertEqual(models[1]['provider'], 'opencode-go')
+        self.assertEqual(models[1]['cost'], 0.1)
+
+    def test_model_cost_follows_the_cost_setting(self):
+        stats = {'tokens': {'input': 10},
+                 'models': [{'model': {'id': 'm'}, 'tokens': {'input': 10}, 'cost': 1.5}]}
+        model = opencode_usage.normalize(stats, None, 7, 'remaining', now=1, show_cost=False)
+        self.assertIsNone(model['stats']['models'][0]['cost'])
+
+    def test_missing_models_read_as_an_empty_list(self):
+        model = opencode_usage.normalize({'tokens': {}}, None, 7, 'remaining', now=1)
+        self.assertEqual(model['stats']['models'], [])
+
+    def test_model_share_includes_reasoning_and_both_cache_counts(self):
+        tokens = {'input': 10, 'output': 20, 'reasoning': 30,
+                  'cache': {'read': 40, 'write': 50}}
+        stats = {'tokens': tokens,
+                 'models': [{'model': {'id': 'cached-model'}, 'tokens': tokens}]}
+        model = opencode_usage.normalize(stats, None, 30, 'remaining', now=1)
+        self.assertEqual(model['days'], 30)
+        self.assertEqual(model['stats']['models'][0]['tokens'], 150)
+        self.assertEqual(model['stats']['models'][0]['share'], 100)
+
+    def test_invalid_model_tokens_are_omitted(self):
+        invalid = [None, {}, {'tokens': {'input': -1}},
+                   {'tokens': {'output': True}}, {'tokens': {'reasoning': float('nan')}},
+                   {'tokens': {'cache': 'bad'}}]
+        entries = [dict(item or {}, model={'id': 'invalid'}) for item in invalid]
+        self.assertEqual(opencode_usage.model_usage(entries, 100), [])
+
+    def test_zero_usage_has_zero_share(self):
+        entries = [{'model': {'id': 'unused'}, 'tokens': {}}]
+        self.assertEqual(opencode_usage.model_usage(entries, 0)[0]['share'], 0)

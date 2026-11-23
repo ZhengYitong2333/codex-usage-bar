@@ -155,7 +155,7 @@ class UsageTests(unittest.TestCase):
              patch.object(codex_usage.quota_api, 'query_usage',
                           return_value={dt.datetime.now().strftime('%Y-%m-%d'): 100}):
             data = codex_usage.collect_usage(Path('.'))
-        self.assertTrue(calls['tail_only'])
+        self.assertEqual(calls, {}, 'Live quota and account usage should not scan local logs')
         self.assertEqual(data['tokens_source'], '账户 API')
         self.assertEqual(data['history'][-1]['tokens'], 100)
 
