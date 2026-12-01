@@ -444,6 +444,17 @@ def opencode_model(settings):
     return result
 
 
+def antigravity_model(settings):
+    import antigravity_usage
+    result = antigravity_usage.query(
+        display=settings['display'],
+        cli=settings['antigravity_cli'] or None,
+        show_countdown=settings['show_countdown'],
+    )
+    result['metrics'] = metrics.readings('antigravity', result, settings)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--codex-home', type=Path, default=Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))))
@@ -454,6 +465,7 @@ def main():
     parser.add_argument('--ui-json', action='store_true')
     parser.add_argument('--ui-stream', action='store_true', help='先输出额度，再输出含用量的完整结果（JSON Lines）')
     parser.add_argument('--opencode-json', action='store_true')
+    parser.add_argument('--antigravity-json', action='store_true')
     parser.add_argument('--metrics', action='store_true', help='输出菜单栏指标及当前读数')
     parser.add_argument('--catalog', action='store_true', help='配合 --metrics 只读取指标定义')
     parser.add_argument('--available-windows', action='store_true')
@@ -474,13 +486,17 @@ def main():
     if args.opencode_json:
         print(json.dumps(opencode_model(preferences.read()), ensure_ascii=False))
         return
+    if args.antigravity_json:
+        print(json.dumps(antigravity_model(preferences.read()), ensure_ascii=False))
+        return
     if args.metrics:
         from concurrent.futures import ThreadPoolExecutor
         settings = preferences.read()
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             codex = pool.submit(lambda: ui_model(collect_usage(args.codex_home, local_only=args.local_only), settings))
             opencode = pool.submit(opencode_model, settings)
-            result = codex.result()['metrics'] + opencode.result()['metrics']
+            antigravity = pool.submit(antigravity_model, settings)
+            result = codex.result()['metrics'] + opencode.result()['metrics'] + antigravity.result()['metrics']
         print(json.dumps(result, ensure_ascii=False))
         return
     if args.available_windows:

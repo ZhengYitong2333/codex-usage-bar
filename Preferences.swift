@@ -21,6 +21,14 @@ struct Preferences: Codable, Equatable {
     var codex_show_secondary = true
     var show_claude = false
     var claude_display = "remaining"
+    var show_antigravity = false
+    var antigravity_show_gemini = true
+    var antigravity_show_3p = true
+    var antigravity_show_5h = true
+    var antigravity_show_weekly = true
+    var antigravity_cli = ""
+    var auto_check_updates = true
+    var skipped_version = ""
     var show_deepseek = false
     var deepseek_show_breakdown = true
     var show_opencode = false
@@ -36,13 +44,14 @@ struct Preferences: Codable, Equatable {
     var menu_bar_items: [MetricID] = [.init(provider: "codex", meter: "auto")]
 
     var needsDeepSeek: Bool { show_deepseek || menu_bar_items.contains { $0.provider == "deepseek" } }
+    var needsAntigravity: Bool { show_antigravity || menu_bar_items.contains { $0.provider == "antigravity" } }
 
     static func decode(_ data: Data) throws -> Self {
         try JSONDecoder().decode(Self.self, from: data)
     }
 
     func displayMode(for metric: MenuBarMetric) -> String {
-        if ["codex", "opencode", "claude"].contains(metric.provider) { return display }
+        if ["codex", "opencode", "claude", "antigravity"].contains(metric.provider) { return display }
         let object = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self))) as? [String: Any]
         return object?[metric.displayKey] as? String ?? metric.display
     }
@@ -68,6 +77,8 @@ struct Preferences: Codable, Equatable {
                 || opencode_show_weekly != old.opencode_show_weekly || opencode_show_monthly != old.opencode_show_monthly
         case "claude":
             return (show_claude && !old.show_claude) || (selected.contains(provider) && !oldSelected.contains(provider))
+        case "antigravity":
+            return needsAntigravity && (!old.needsAntigravity || antigravity_cli != old.antigravity_cli)
         case "deepseek": return needsDeepSeek && !old.needsDeepSeek
         default: return false
         }

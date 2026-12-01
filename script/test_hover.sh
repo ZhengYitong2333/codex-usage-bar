@@ -32,6 +32,6 @@ opencode = normalize({
 PY
 xcrun swiftc -D DEBUG -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path "$project_root/.build/module-cache" \
-  "$project_root/MenuBarRenderer.swift" "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/ClaudeUsage.swift" "$project_root/.build/HoverAppSource.swift" \
+  "$project_root/MenuBarRenderer.swift" "$project_root/MenuBarMetric.swift" "$project_root/Preferences.swift" "$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/ClaudeUsage.swift" "$project_root/AntigravityUsage.swift" "$project_root/AppUpdater.swift" "$project_root/.build/HoverAppSource.swift" \
   "$project_root/script/test_hover.swift" -o "$project_root/.build/test-hover"
 "$project_root/.build/test-hover" "$project_root"

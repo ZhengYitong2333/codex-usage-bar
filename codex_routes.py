@@ -12,6 +12,8 @@ PROBE_INTERVAL = 2 * 60 * 60
 ROUTE_FILE = SUPPORT / 'codex-route.json'
 OPENCODE_ROUTE_FILE = SUPPORT / 'opencode-route.json'
 DEEPSEEK_ROUTE_FILE = SUPPORT / 'deepseek-route.json'
+ANTIGRAVITY_ROUTE_FILE = SUPPORT / 'antigravity-route.json'
+UPDATE_ROUTE_FILE = SUPPORT / 'update-route.json'
 PROXY_FILE = SUPPORT / 'codex-proxy.json'
 
 

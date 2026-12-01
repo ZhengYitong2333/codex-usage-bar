@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 enum SettingsSource: String, CaseIterable {
-    case codex = "Codex", openCode = "OpenCode", deepSeek = "DeepSeek", claude = "Claude"
+    case codex = "Codex", openCode = "OpenCode", deepSeek = "DeepSeek", claude = "Claude", antigravity = "Antigravity"
     var id: String { rawValue.lowercased() }
     var icon: String {
         switch self {
@@ -10,6 +10,7 @@ enum SettingsSource: String, CaseIterable {
         case .openCode: return "curlybraces"
         case .deepSeek: return "creditcard"
         case .claude: return "sparkle"
+        case .antigravity: return "sparkles"
         }
     }
     var visibility: WritableKeyPath<Preferences, Bool> {
@@ -18,6 +19,7 @@ enum SettingsSource: String, CaseIterable {
         case .openCode: return \.show_opencode
         case .deepSeek: return \.show_deepseek
         case .claude: return \.show_claude
+        case .antigravity: return \.show_antigravity
         }
     }
 }
@@ -93,7 +95,7 @@ enum SettingsSource: String, CaseIterable {
     }
     var visibleCardCount: Int { sources.filter { draft[keyPath: $0.visibility] }.count }
     func selectVisiblePage() {
-        if !["general", "appearance"].contains(selectedTab) && !sources.contains(where: { $0.rawValue == selectedTab }) {
+        if !["general", "appearance", "about"].contains(selectedTab) && !sources.contains(where: { $0.rawValue == selectedTab }) {
             selectedTab = "general"
         }
     }
@@ -155,6 +157,7 @@ enum SettingsSource: String, CaseIterable {
             next.show_tokens = defaults.show_tokens; next.show_countdown = defaults.show_countdown
             next.stale_minutes = defaults.stale_minutes; next.low_quota_warning = defaults.low_quota_warning
             next.low_quota_threshold = defaults.low_quota_threshold
+            next.auto_check_updates = defaults.auto_check_updates
         }
         draft = next
     }

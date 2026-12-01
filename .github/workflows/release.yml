@@ -1,0 +1,54 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g. 2.1.0, defaults to VERSION file)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+            ver="${ver#v}"
+          else
+            ver="$(tr -d '[:space:]' < VERSION)"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+      - name: Run Python tests and privacy checks
+        run: |
+          python3 -m unittest discover -s . -p 'test_*.py' -v
+          python3 script/check_privacy.py
+      - name: Run native macOS tests
+        run: |
+          bash ./script/test_menu_bar.sh
+          bash ./script/test_settings.sh
+          bash ./script/test_hover.sh
+      - name: Package universal macOS release
+        run: |
+          bash ./script/package_release.sh --universal --version "${{ steps.version.outputs.version }}"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Codex Usage ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/release/codex-usage-bar-v${{ steps.version.outputs.version }}-macos.zip
+            dist/release/codex-usage-bar-v${{ steps.version.outputs.version }}-macos.zip.sha256

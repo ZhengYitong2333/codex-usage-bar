@@ -15,7 +15,7 @@ build_app() {
   mkdir -p "$bundle/Contents/MacOS"
   local flags=(-O)
   if [[ "$mode" == --debug ]]; then flags+=(-D DEBUG); fi
-  flags+=("$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/ClaudeUsage.swift" "$project_root/MenuBarRenderer.swift")
+  flags+=("$project_root/UsageCountUp.swift" "$project_root/DeepSeek.swift" "$project_root/ClaudeUsage.swift" "$project_root/AntigravityUsage.swift" "$project_root/AppUpdater.swift" "$project_root/MenuBarRenderer.swift")
   if [[ "$source" == SettingsApp.swift ]]; then
     flags+=("$project_root/SettingsStore.swift" "$project_root/SettingsView.swift" "$project_root/SourceAccountSettings.swift" "$project_root/SettingsWindowLifecycle.swift")
   fi

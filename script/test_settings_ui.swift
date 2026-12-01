@@ -9,10 +9,11 @@ import SwiftUI
         let root = inspect ? Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
             : URL(fileURLWithPath: CommandLine.arguments[1])
         var payload = try SettingsPayload.load(script: root.appendingPathComponent("codex_usage.py"), defaults: true)
-        payload.settings.enabled_sources = ["codex", "opencode", "deepseek", "claude"]
+        payload.settings.enabled_sources = ["codex", "opencode", "deepseek", "claude", "antigravity"]
         payload.settings.show_opencode = true
         payload.settings.show_deepseek = true
         payload.settings.show_claude = true
+        payload.settings.show_antigravity = true
         payload.settings.menu_bar_items = [.init(provider: "codex", meter: "auto"), .init(provider: "opencode", meter: "weekly")]
         if inspect {
             app.setActivationPolicy(.regular)
@@ -32,8 +33,10 @@ import SwiftUI
         let scenarios: [(String, String, NSSize, ColorScheme)] = [
             ("general", "general", NSSize(width: 720, height: 600), .light),
             ("menu", "appearance", NSSize(width: 720, height: 600), .light),
+            ("about", "about", NSSize(width: 720, height: 600), .light),
             ("codex", "Codex", NSSize(width: 720, height: 600), .light),
             ("opencode", "OpenCode", NSSize(width: 720, height: 600), .light),
+            ("antigravity", "Antigravity", NSSize(width: 720, height: 600), .light),
             ("general-dark", "general", NSSize(width: 720, height: 600), .dark),
             ("menu-dark", "appearance", NSSize(width: 720, height: 600), .dark),
             ("opencode-dark", "OpenCode", NSSize(width: 720, height: 600), .dark),
@@ -63,7 +66,7 @@ import SwiftUI
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 view.layoutSubtreeIfNeeded()
                 assert(view.bounds.width == size.width && view.bounds.height == size.height)
-                assert(window.title.contains(page == "appearance" ? "菜单栏" : page == "general" ? "通用" : page), name)
+                assert(window.title.contains(page == "appearance" ? "菜单栏" : page == "general" ? "通用" : page == "about" ? "关于" : page), name)
                 // Closing must flush the debounce before the window disappears.
                 store.draft.label_size = 9
                 window.performClose(nil)

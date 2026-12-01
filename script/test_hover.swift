@@ -7,11 +7,11 @@ func hoverLog(_ line: String) {}
 struct HoverTests {
     @MainActor static func main() throws {
         let cards = ProviderCardID.order(from: "codex,unknown,codex")
-        assert(cards == [.codex, .opencode, .deepseek, .claude])
+        assert(cards == [.codex, .opencode, .deepseek, .claude, .antigravity])
         var visibility = Preferences()
         visibility.show_deepseek = true
         assert(ProviderCardID.reordered(cards, moving: .deepseek, to: .codex, settings: visibility)
-               == [.deepseek, .opencode, .codex, .claude])
+               == [.deepseek, .opencode, .codex, .claude, .antigravity])
         assert(ProviderCardID.reordered(cards, moving: .opencode, to: .codex, settings: visibility) == nil)
         assert(ProviderCardID.reordered(cards, moving: .codex, to: .codex, settings: visibility) == nil)
         var presence = ChartHoverPresence()

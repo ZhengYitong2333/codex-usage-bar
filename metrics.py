@@ -6,7 +6,11 @@ WEEKLY = '每周额度'
 MONTHLY = '每月额度'
 QUOTA_LABELS = {'primary': FIVE_HOUR, 'secondary': WEEKLY,
                 'rolling': FIVE_HOUR, 'weekly': WEEKLY, 'monthly': MONTHLY,
-                'five_hour': FIVE_HOUR, 'seven_day': WEEKLY}
+                'five_hour': FIVE_HOUR, 'seven_day': WEEKLY,
+                'gemini_5h': f'Gemini · {FIVE_HOUR}',
+                'gemini_weekly': f'Gemini · {WEEKLY}',
+                '3p_5h': f'Claude/GPT · {FIVE_HOUR}',
+                '3p_weekly': f'Claude/GPT · {WEEKLY}'}
 CATALOG = [
     dict(provider='codex', meter='auto', label='Codex 当前主额度（自动）', short_label='Codex', automatic=True),
     dict(provider='codex', meter='primary', label=f'Codex · {FIVE_HOUR}', short_label='Codex 5h'),
@@ -17,6 +21,11 @@ CATALOG = [
     dict(provider='deepseek', meter='balance', label='DeepSeek · 余额', short_label='DeepSeek'),
     dict(provider='claude', meter='five_hour', label=f'Claude · {FIVE_HOUR}', short_label='Claude 5h'),
     dict(provider='claude', meter='seven_day', label=f'Claude · {WEEKLY}', short_label='Claude 周'),
+    dict(provider='antigravity', meter='auto', label='Antigravity 当前主额度（自动）', short_label='AGY', automatic=True),
+    dict(provider='antigravity', meter='gemini_5h', label=f'Antigravity · Gemini {FIVE_HOUR}', short_label='AGY G5h'),
+    dict(provider='antigravity', meter='gemini_weekly', label=f'Antigravity · Gemini {WEEKLY}', short_label='AGY G周'),
+    dict(provider='antigravity', meter='3p_5h', label=f'Antigravity · Claude/GPT {FIVE_HOUR}', short_label='AGY 3P 5h'),
+    dict(provider='antigravity', meter='3p_weekly', label=f'Antigravity · Claude/GPT {WEEKLY}', short_label='AGY 3P 周'),
 ]
 LEGACY = {
     'codex': dict(provider='codex', meter='auto'),
@@ -76,6 +85,13 @@ def readings(provider, snapshot, settings, updated=None):
         values['auto'] = headline.get('used')
         if headline.get('label'):
             result[0]['label'] = 'Codex · ' + headline['label']
+    elif provider == 'antigravity':
+        values = {m['key']: m.get('used') for m in snapshot.get('menu_bar_meters', [])}
+        headline = snapshot.get('headline') or {}
+        values['auto'] = headline.get('used')
+        if headline.get('label'):
+            result[0]['label'] = 'Antigravity · ' + headline['label']
+        updated = snapshot.get('updated')
     else:
         values = {m['key']: m.get('used') for m in snapshot.get('menu_bar_meters', [])}
         updated = snapshot.get('updated')

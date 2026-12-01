@@ -225,7 +225,7 @@ enum SettingsTests {
         var visual = payload.settings
         visual.label_size = 9; visual.width = 44; visual.refresh_minutes = 2
         visual.display = "used"; visual.show_countdown = false
-        for provider in ["codex", "opencode", "claude", "deepseek"] {
+        for provider in ["codex", "opencode", "claude", "deepseek", "antigravity"] {
             assert(!visual.needsQuery(comparedTo: payload.settings, provider: provider))
         }
         var warning = payload.settings
@@ -260,6 +260,85 @@ enum SettingsTests {
         assert(claudeMenu.map(\.value) == ["—", "32%"])
         assert(usage.claude?.windows.first?.amount(display: "used") == 31.5)
         assert(AppLinks.usageURL(showCodex: false, openCodeURL: nil, showOpenCode: false, showClaude: true).host == "claude.ai")
+        assert(AppLinks.usageURL(showCodex: false, openCodeURL: nil, showOpenCode: false, showAntigravity: true).host == "antigravity.google")
+
+        // Execute the generated login command against a harmless CLI fixture.
+        let loginCLI = temporary.appendingPathComponent("agy user's CLI")
+        let loginOutput = temporary.appendingPathComponent("login-arguments")
+        try "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AGY_LOGIN_TEST_OUTPUT\"\n".write(to: loginCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: loginCLI.path)
+        let homeDepth = URL(fileURLWithPath: NSHomeDirectory()).pathComponents.filter { $0 != "/" }.count
+        // The temporary directory is outside the home; traverse to it from a ~/ path.
+        let tildeCLI = "~/" + String(repeating: "../", count: homeDepth) + loginCLI.path.dropFirst()
+        for configured in [loginCLI.path, "  " + tildeCLI + "  "] {
+            let command = AntigravityCard.loginCommand(cli: configured)
+            let process = Process(), errors = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", command]
+            process.environment = ProcessInfo.processInfo.environment.merging(["AGY_LOGIN_TEST_OUTPUT": loginOutput.path]) { _, new in new }
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errors
+            try process.run()
+            let stderr = errors.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            assert(process.terminationStatus == 0 && stderr.isEmpty)
+            let arguments = try String(contentsOf: loginOutput)
+            assert(arguments == "acp\n--login\n")
+        }
+        assert(AntigravityCard.loginCommand(cli: "  ").hasPrefix("agy acp --login"))
+
+        let agyDecoder = JSONDecoder()
+        agyDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        var agy = try agyDecoder.decode(AntigravityModel.self, from: Data("""
+        {"available":true,"display":"remaining","updated":2000,
+         "groups":[
+           {"key":"gemini","name":"Gemini Models","label":"Gemini 模型","buckets":[
+             {"key":"gemini_5h","group_key":"gemini","group_label":"Gemini 模型","short_group":"Gemini","window":"5h","label":"5 小时额度","used":84,"remaining":16,"amount":16,"limited":false,"resets_at":5600},
+             {"key":"gemini_weekly","group_key":"gemini","group_label":"Gemini 模型","short_group":"Gemini","window":"weekly","label":"每周额度","used":22,"remaining":78,"amount":78,"limited":false,"resets_at":90000}
+           ]},
+           {"key":"3p","name":"Claude and GPT models","label":"Claude / GPT","buckets":[
+             {"key":"3p_5h","group_key":"3p","group_label":"Claude / GPT","short_group":"Claude/GPT","window":"5h","label":"5 小时额度","used":100,"remaining":0,"amount":0,"limited":true,"resets_at":7200}
+           ]}
+         ],
+         "headline":{"key":"3p_5h","label":"Claude/GPT 5 小时额度","used":100,"remaining":0,"amount":0,"resets_at":7200},
+         "metrics":[
+           {"provider":"antigravity","meter":"auto","label":"Antigravity · Claude/GPT 5 小时额度","short_label":"AGY","automatic":true,"display_key":"display","display":"remaining","used":100,"updated":2000},
+           {"provider":"antigravity","meter":"gemini_5h","label":"Antigravity · Gemini 5 小时额度","short_label":"AGY G5h","automatic":false,"display_key":"display","display":"remaining","used":84,"updated":2000}
+         ]}
+        """.utf8))
+        var agyPrefs = payload.settings
+        agyPrefs.display = "used"
+        agyPrefs.antigravity_show_3p = false
+        agyPrefs.antigravity_show_weekly = false
+        agy.applyPreferences(agyPrefs)
+        assert(agy.popupGroups(agyPrefs).map(\.key) == ["gemini"])
+        assert(agy.popupGroups(agyPrefs).first?.buckets.map(\.key) == ["gemini_5h"])
+        assert(agy.popupGroups(agyPrefs).first?.buckets.first?.amount == 84)
+        var agyMenu = payload.settings
+        assert(!agyMenu.needsAntigravity)
+        let withoutAgy = agyMenu
+        agyMenu.menu_bar_items.append(.init(provider: "antigravity", meter: "gemini_5h"))
+        assert(agyMenu.needsAntigravity && agyMenu.needsQuery(comparedTo: withoutAgy, provider: "antigravity"))
+        var agyCliChanged = agyMenu
+        agyCliChanged.antigravity_cli = "/example/agy"
+        assert(agyCliChanged.needsQuery(comparedTo: agyMenu, provider: "antigravity"))
+
+        var updatePref = payload.settings
+        updatePref.auto_check_updates = false
+        updatePref.skipped_version = "2.2.0"
+        for provider in ["codex", "opencode", "claude", "deepseek", "antigravity"] {
+            assert(!updatePref.needsQuery(comparedTo: payload.settings, provider: provider))
+        }
+        let updateDecoder = JSONDecoder()
+        updateDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        let updateInfo = try updateDecoder.decode(AppUpdateInfo.self, from: Data("""
+        {"status":"update_available","current_version":"2.1.0","latest_version":"2.2.0",
+         "release_name":"v2.2.0","release_notes":"修复与优化","release_url":"https://github.com/ZhengYitong2333/codex-usage-bar/releases/tag/v2.2.0",
+         "asset_name":"codex-usage-bar-v2.2.0-macos.zip","asset_url":"https://github.com/ZhengYitong2333/codex-usage-bar/releases/download/v2.2.0/codex-usage-bar-v2.2.0-macos.zip",
+         "asset_size":1048576,"sha256_url":"https://github.com/ZhengYitong2333/codex-usage-bar/releases/download/v2.2.0/codex-usage-bar-v2.2.0-macos.zip.sha256",
+         "can_auto_install":true}
+        """.utf8))
+        assert(updateInfo.isUpdateAvailable && updateInfo.canAutoInstall && updateInfo.latestVersion == "2.2.0")
 
         var metrics = payload.metrics.filter { !$0.isBalance }
         for index in metrics.indices { metrics[index].used = 18; metrics[index].updated = 1000 }

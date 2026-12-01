@@ -34,6 +34,10 @@ enum MenuBarTests {
         assert(stale.value == "18%!" && stale.tooltip.contains("已过时"))
         assert(Set(catalog.map(\.shortLabel)).count == catalog.count)
         assert(catalog.first { $0.provider == "opencode" && $0.meter == "rolling" }?.shortLabel == "OpenCode")
+        let agyAuto = catalog.first { $0.provider == "antigravity" && $0.automatic }!
+        let agyFixed = catalog.first { $0.provider == "antigravity" && $0.meter == "gemini_5h" }!
+        assert(MenuBarMetric.selection([agyAuto.id, other.id], metric: agyFixed, enabled: true, catalog: catalog) == [other.id, agyFixed.id])
+        assert(MenuBarMetric.selection([agyFixed.id, other.id], metric: agyAuto, enabled: true, catalog: catalog) == [other.id, agyAuto.id])
         var balance = catalog.first { $0.isBalance }!
         assert(balance.reading(used: 18, display: "used").value == "—")
         balance.balanceAmount = "123.4567"; balance.balanceCurrency = "CNY"

@@ -222,6 +222,47 @@ struct OpenCodeModel: Codable, Equatable {
     }
 }
 
+extension AntigravityModel {
+    mutating func applyPreferences(_ prefs: Preferences) {
+        display = prefs.display
+        for groupIndex in groups.indices {
+            for bucketIndex in groups[groupIndex].buckets.indices {
+                let bucket = groups[groupIndex].buckets[bucketIndex]
+                groups[groupIndex].buckets[bucketIndex].amount = prefs.display == "used" ? bucket.used : bucket.remaining
+                if let reset = bucket.resetsAt {
+                    groups[groupIndex].buckets[bucketIndex].resetText = quotaResetText(reset, countdown: prefs.show_countdown)
+                }
+            }
+        }
+        if var meters = menuBarMeters {
+            for index in meters.indices {
+                meters[index].amount = prefs.display == "used" ? meters[index].used : meters[index].remaining
+                if let reset = meters[index].resetsAt {
+                    meters[index].resetText = quotaResetText(reset, countdown: prefs.show_countdown)
+                }
+            }
+            menuBarMeters = meters
+        }
+        if var head = headline {
+            head.amount = prefs.display == "used" ? head.used : head.remaining
+            if let reset = head.resetsAt {
+                head.resetText = quotaResetText(reset, countdown: prefs.show_countdown)
+            }
+            headline = head
+        }
+        if var readings = metrics {
+            for index in readings.indices {
+                readings[index].display = prefs.display
+                if readings[index].automatic, let head = headline {
+                    readings[index].used = head.used
+                    readings[index].label = "Antigravity · " + head.label
+                }
+            }
+            metrics = readings
+        }
+    }
+}
+
 func quotaResetText(_ reset: Double, countdown: Bool, now: Double = Date().timeIntervalSince1970) -> String {
     guard reset > now else { return "已到重置时间，等待更新" }
     if !countdown { return "重置于 " + Date(timeIntervalSince1970: reset).formatted(date: .abbreviated, time: .shortened) }
@@ -321,21 +362,27 @@ final class UsageStore: ObservableObject {
     @Published var claude: ClaudeReport?
     private var claudeLoading = false
     @Published var opencode: OpenCodeModel?
+    @Published var antigravity: AntigravityModel?
     private(set) var codexQuotaRevision = 0
     private(set) var openCodeQuotaRevision = 0
+    private(set) var antigravityQuotaRevision = 0
     @Published var refreshing = false
     @Published var opencodeRefreshing = false
+    @Published var antigravityRefreshing = false
     @Published var message: String?
     @Published var opencodeMessage: String?
+    @Published var antigravityMessage: String?
     var onModel: ((UIModel?) -> Void)?
 
     let deepseek = DeepSeekStore()
+    let updater: UpdateManager
     private let script: URL
     let settings: AppSettings
     private var appliedPreferences: Preferences
 
     init(settings: AppSettings? = nil, script: URL = SettingsPayload.script) {
         self.script = script
+        self.updater = UpdateManager(settingsScript: script)
         self.settings = settings ?? AppSettings()
         self.appliedPreferences = self.settings.preferences
         // The settings window writes the file; a missed notification still
@@ -353,11 +400,18 @@ final class UsageStore: ObservableObject {
         appliedPreferences = current
         model?.applyPreferences(current)
         opencode?.applyPreferences(current)
+        antigravity?.applyPreferences(current)
+        if !current.needsAntigravity {
+            antigravity = nil
+            antigravityMessage = nil
+        }
+        updater.syncSkippedVersion(current.skipped_version)
         objectWillChange.send()
         onModel?(model)
         if current.needsQuery(comparedTo: previous, provider: "codex") { refreshCodex() }
         if current.needsQuery(comparedTo: previous, provider: "opencode") { refreshOpenCode() }
         if current.needsQuery(comparedTo: previous, provider: "claude") { refreshClaude() }
+        if current.needsQuery(comparedTo: previous, provider: "antigravity") { refreshAntigravity() }
         if current.needsDeepSeek != previous.needsDeepSeek { deepseek.refresh(enabled: current.needsDeepSeek) }
     }
 
@@ -366,6 +420,7 @@ final class UsageStore: ObservableObject {
         refreshCodex()
         refreshOpenCode()
         refreshClaude()
+        refreshAntigravity()
         deepseek.refresh(enabled: settings.preferences.needsDeepSeek)
     }
 
@@ -492,6 +547,66 @@ final class UsageStore: ObservableObject {
         return (nil, "OpenCode 查询失败")
     }
 
+    private func refreshAntigravity() {
+        guard settings.preferences.needsAntigravity else {
+            antigravity = nil
+            antigravityMessage = nil
+            return
+        }
+        guard !antigravityRefreshing else { return }
+        let preferences = settings.preferences
+        antigravityRefreshing = true
+        let script = self.script
+        DispatchQueue.global(qos: .utility).async {
+            let (model, error) = Self.loadAntigravity(script: script)
+            DispatchQueue.main.async {
+                self.antigravityRefreshing = false
+                guard self.settings.preferences.needsAntigravity else {
+                    self.antigravity = nil
+                    self.antigravityMessage = nil
+                    return
+                }
+                guard !self.settings.preferences.needsQuery(comparedTo: preferences, provider: "antigravity") else {
+                    self.refreshAntigravity()
+                    return
+                }
+                if var model {
+                    model.applyPreferences(self.settings.preferences)
+                    if model.available && model.error == nil && !model.groups.isEmpty {
+                        self.antigravityQuotaRevision += 1
+                    }
+                    self.antigravity = model
+                    self.antigravityMessage = nil
+                } else {
+                    self.antigravityMessage = error
+                }
+                self.onModel?(self.model)
+            }
+        }
+    }
+
+    private nonisolated static func loadAntigravity(script: URL) -> (AntigravityModel?, String?) {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [script.path, "--antigravity-json"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return (nil, "无法启动 Antigravity 查询")
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        if let model = try? decoder.decode(AntigravityModel.self, from: data) {
+            return (model, nil)
+        }
+        return (nil, "Antigravity 查询失败")
+    }
+
     private nonisolated static func loadCodex(script: URL, onQuota: @escaping (UIModel) -> Void) -> (UIModel?, String?) {
         let process = Process()
         let pipe = Pipe()
@@ -564,6 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let popover = NSPopover()
     private let store = UsageStore()
     private(set) var refreshTimer: Timer?
+    private var updateTimer: Timer?
     private var settingsObserver: NSObjectProtocol?
     private var activePopoverID: UUID?
     private var chartPanel: NSPanel?
@@ -604,6 +720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         store.refresh()
+        scheduleUpdateChecks()
         if CommandLine.arguments.contains("--show-popover") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.togglePopover() }
         }
@@ -619,14 +736,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
+        updateTimer?.invalidate()
         if let settingsObserver {
             DistributedNotificationCenter.default().removeObserver(settingsObserver)
         }
     }
 
+    private func scheduleUpdateChecks() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.store.settings.preferences.auto_check_updates else { return }
+            self.store.updater.checkForUpdates(manual: false, showHUD: false)
+        }
+        updateTimer?.invalidate()
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.store.settings.preferences.auto_check_updates else { return }
+                self.store.updater.checkForUpdates(manual: false, showHUD: false)
+            }
+        }
+    }
+
     private func apply(_ model: UIModel?) {
         let values = StatusIcon.values(selected: store.settings.menuBarItems, catalog: store.settings.catalog,
-                                       readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []) + store.claudeMetrics + store.deepSeekMetrics,
+                                       readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []) + store.claudeMetrics + store.deepSeekMetrics + (store.antigravity?.metrics ?? []),
                                        staleMinutes: store.settings.staleMinutes)
         let prefs = store.settings.preferences
         let icon = UIModel.Icon(labelSize: Double(prefs.label_size), valueSize: Double(prefs.value_size),
@@ -801,6 +933,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(item("立即查询额度", #selector(refreshNow), "r"))
         menu.addItem(item("打开用量页面", #selector(openUsage), ""))
+        if let update = store.updater.availableUpdate, let ver = update.latestVersion {
+            menu.addItem(item("发现新版本 v\(ver)…", #selector(openUpdateHUD), ""))
+        } else {
+            menu.addItem(item("检查更新…", #selector(checkForUpdates), ""))
+        }
         menu.addItem(item("设置…", #selector(openSettings), ","))
         menu.addItem(.separator())
         menu.addItem(item("退出", #selector(quit), "q"))
@@ -817,8 +954,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func refreshNow() { store.refresh() }
 
+    @objc private func checkForUpdates() {
+        store.updater.checkForUpdates(manual: true, showHUD: true)
+    }
+
+    @objc private func openUpdateHUD() {
+        store.updater.presentAvailableUpdate()
+    }
+
     @objc private func openUsage() {
-        AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode, showClaude: store.settings.preferences.show_claude)
+        AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl,
+                           showOpenCode: store.settings.showOpenCode, showClaude: store.settings.preferences.show_claude,
+                           showAntigravity: store.settings.preferences.show_antigravity)
     }
 
     @objc private func openSettings() {
@@ -840,16 +987,21 @@ extension AppDelegate: NSPopoverDelegate {
 
 @MainActor
 enum AppLinks {
-    static func usageURL(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool = true, showClaude: Bool = false) -> URL {
+    static func usageURL(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool = true,
+                         showClaude: Bool = false, showAntigravity: Bool = false) -> URL {
         if showCodex { return URL(string: "https://chatgpt.com/codex/settings/usage")! }
         if !showOpenCode && showClaude { return URL(string: "https://claude.ai/settings/usage")! }
+        if !showOpenCode && showAntigravity { return URL(string: "https://antigravity.google")! }
         if !showOpenCode { return URL(string: "https://platform.deepseek.com/usage")! }
         if let text = openCodeURL, let url = URL(string: text), ["https", "http"].contains(url.scheme) { return url }
         return URL(string: "https://opencode.ai/console")!
     }
 
-    static func openUsage(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool, showClaude: Bool = false) {
-        NSWorkspace.shared.open(usageURL(showCodex: showCodex, openCodeURL: openCodeURL, showOpenCode: showOpenCode, showClaude: showClaude))
+    static func openUsage(showCodex: Bool, openCodeURL: String?, showOpenCode: Bool,
+                          showClaude: Bool = false, showAntigravity: Bool = false) {
+        NSWorkspace.shared.open(usageURL(showCodex: showCodex, openCodeURL: openCodeURL,
+                                         showOpenCode: showOpenCode, showClaude: showClaude,
+                                         showAntigravity: showAntigravity))
     }
 
     static func settingsURL(beside bundle: URL = Bundle.main.bundleURL) -> URL? {
@@ -870,7 +1022,7 @@ enum AppLinks {
 }
 
 enum ProviderCardID: String, CaseIterable {
-    case codex, opencode, deepseek, claude
+    case codex, opencode, deepseek, claude, antigravity
 
     static func order(from saved: String) -> [Self] {
         var order: [Self] = []
@@ -898,6 +1050,7 @@ enum ProviderCardID: String, CaseIterable {
         case .opencode: return settings.show_opencode
         case .claude: return settings.show_claude
         case .deepseek: return settings.show_deepseek
+        case .antigravity: return settings.show_antigravity
         }
     }
 }
@@ -980,6 +1133,7 @@ struct PopoverView: View {
     var body: some View {
         let maximumHeight = max(120, min(680, (NSScreen.main?.visibleFrame.height ?? 800) - 140))
         VStack(spacing: 0) {
+            PopoverUpdateBanner(updater: store.updater)
             ViewThatFits(in: .vertical) {
                 content.padding(.horizontal, 16).padding(.vertical, 4)
                 ScrollView { content.padding(.horizontal, 16).padding(.vertical, 4) }
@@ -1082,6 +1236,8 @@ struct PopoverView: View {
         case .deepseek:
             DeepSeekCard(store: store.deepseek, animate: animateBar,
                          showBreakdown: store.settings.preferences.deepseek_show_breakdown) { ProviderCardTitle(title: $0) }
+        case .antigravity:
+            AntigravityCard(store: store, animateBar: animateBar)
         }
     }
 
@@ -1233,7 +1389,9 @@ struct PopoverView: View {
         HStack(spacing: 2) {
             FooterButton(icon: "arrow.clockwise", title: "刷新") { store.refresh() }
             FooterButton(icon: "arrow.up.right.square", title: "用量") {
-                AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl, showOpenCode: store.settings.showOpenCode, showClaude: store.settings.preferences.show_claude)
+                AppLinks.openUsage(showCodex: store.settings.showCodex, openCodeURL: store.opencode?.usageUrl,
+                                   showOpenCode: store.settings.showOpenCode, showClaude: store.settings.preferences.show_claude,
+                                   showAntigravity: store.settings.preferences.show_antigravity)
             }
             FooterButton(icon: "gearshape", title: "设置") {
                 AppLinks.openSettings()
@@ -1522,6 +1680,52 @@ struct LowQuotaNotice: View {
     }
 }
 
+struct PopoverUpdateBanner: View {
+    @ObservedObject var updater: UpdateManager
+
+    var body: some View {
+        if let info = updater.availableUpdate, let version = info.latestVersion, !updater.bannerDismissed {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button { updater.presentAvailableUpdate() } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tint)
+                            Text("新版本 v\(version)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("查看更新详情")
+                    Spacer(minLength: 4)
+                    Button("更新") { updater.presentAvailableUpdate() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                        .foregroundStyle(Color.accentColor)
+                    Button { updater.dismissBanner() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("本次暂不提示")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.06))
+                Divider()
+            }
+        }
+    }
+}
+
 // MARK: - OpenCode card
 
 struct OpenCodeCard: View {
@@ -1704,6 +1908,140 @@ struct OpenCodeCard: View {
     }
 }
 
+// MARK: - Antigravity card
+
+struct AntigravityCard: View {
+    @ObservedObject var store: UsageStore
+    var animateBar = true
+
+    var body: some View {
+        let prefs = store.settings.preferences
+        let display = prefs.display
+        let mode = display == "used" ? "已用" : "剩余"
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 6) {
+                ProviderCardTitle(title: "Antigravity 额度")
+                Spacer()
+                if store.antigravityRefreshing {
+                    ProgressView().controlSize(.small).scaleEffect(0.7)
+                }
+            }
+            if let model = store.antigravity, model.available {
+                let groups = model.popupGroups(prefs)
+                if !groups.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(groups) { group in
+                            groupView(group, mode: mode)
+                        }
+                    }
+                    let visibleBuckets = groups.flatMap(\.buckets)
+                    if visibleBuckets.contains(where: \.limited) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text("部分模型分组额度已用尽，等待重置")
+                        }
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                    } else {
+                        let low = visibleBuckets.filter {
+                            quotaIsLow(used: $0.used, updated: model.updated, reset: $0.resetsAt, preferences: prefs)
+                        }.map { ($0.shortGroup ?? $0.groupLabel) + " " + periodLabel($0.label) }
+                        if !low.isEmpty { LowQuotaNotice(labels: low) }
+                    }
+                }
+                if model.authRequired == true {
+                    LoginRow(message: "未登录 Antigravity",
+                             command: loginCommand,
+                             help: "在终端中执行 agy acp --login")
+                } else if let error = model.error ?? store.antigravityMessage {
+                    Text(error)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if groups.isEmpty {
+                    Text("暂无显示的额度窗口")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                if let stamp = model.updated {
+                    let stale = Date().timeIntervalSince1970 - stamp > Double(prefs.stale_minutes * 60)
+                    HStack(spacing: 6) {
+                        Text("更新于 \(Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .shortened)) · Antigravity CLI")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        if stale {
+                            Text("已过时")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            } else if store.antigravityRefreshing && store.antigravity == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在查询 Antigravity…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(store.antigravity?.reason ?? store.antigravityMessage ?? "未检测到 Antigravity CLI")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text("安装 Antigravity CLI (agy) 后自动查询模型额度")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func groupView(_ group: AntigravityModel.Group, mode: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(group.label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            if let primary = group.buckets.first {
+                QuotaGauge(label: primary.label, mode: mode, amount: primary.amount,
+                           fraction: primary.amount / 100, format: .percent, animate: animateBar)
+                    .id(store.antigravityQuotaRevision)
+                if let reset = primary.resetText {
+                    Text(reset)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            ForEach(Array(group.buckets.dropFirst())) { bucket in
+                HStack(spacing: 8) {
+                    Text(periodLabel(bucket.label))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    if let reset = bucket.resetText {
+                        Text(reset)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(mode) \(Int(bucket.amount.rounded()))%")
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var loginCommand: String {
+        Self.loginCommand(cli: store.settings.preferences.antigravity_cli)
+    }
+
+    static func loginCommand(cli: String) -> String {
+        let configured = cli.trimmingCharacters(in: .whitespacesAndNewlines)
+        let binary = configured.isEmpty ? "agy" : TerminalCommand.quote((configured as NSString).expandingTildeInPath)
+        return "\(binary) acp --login; echo '登录完成，可关闭此窗口'"
+    }
+}
+
 func dollars(_ value: Double) -> String {
     String(format: "$%.2f", value)
 }
@@ -1811,7 +2149,7 @@ struct UsageChartCard: View {
         let total = days.reduce(0) { $0 + $1.tokens }
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("近 7 日用量")
+                Text(days.contains { $0.available != nil } ? "近 7 日账户用量" : "近 7 日本机用量")
                     .font(.system(size: 11.5, weight: .medium))
                 Spacer()
                 if let index = hover.index, days.indices.contains(index) {
@@ -1840,7 +2178,9 @@ struct UsageChartCard: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             } else {
-                Text("悬停柱子查看当天用量")
+                Text(days.contains { $0.available == false }
+                     ? "账户接口缺少部分日期；— 表示未返回，不代表 0"
+                     : "悬停柱子查看当天用量")
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
             }
@@ -1869,6 +2209,7 @@ struct UsageChartCard: View {
                                     endPoint: .bottom
                                 ))
                                 .frame(height: animator.shown ? target : 1)
+                                .opacity(day.available == false ? 0 : 1)
                                 .animation(.interpolatingSpring(stiffness: 210, damping: 13)
                                     .delay(Double(index) * 0.035),
                                     value: animator.shown)
@@ -1959,7 +2300,8 @@ struct Sparkline: View {
                         endPoint: .bottom
                     ))
                     .frame(width: 6, height: animator.shown ? max(2, ratio * 20) : 1)
-                    .accessibilityLabel("\(day.date)：\(day.text) tokens")
+                    .opacity(day.available == false ? 0 : 1)
+                    .accessibilityLabel(day.available == false ? "\(day.date)：账户接口未返回用量" : "\(day.date)：\(day.text) tokens")
                     .animation(.interpolatingSpring(stiffness: 240, damping: 14)
                         .delay(Double(index) * 0.03),
                         value: animator.shown)

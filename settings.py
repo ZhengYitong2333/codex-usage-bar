@@ -14,6 +14,9 @@ DEFAULTS = dict(refresh_minutes=5, window='primary', display='remaining',
                 show_codex=True, codex_show_quota=True, codex_show_primary=True, codex_show_secondary=True,
                 show_opencode=False, show_deepseek=False, deepseek_show_breakdown=True,
                 show_claude=False, claude_display='remaining',
+                show_antigravity=False, antigravity_show_gemini=True, antigravity_show_3p=True,
+                antigravity_show_5h=True, antigravity_show_weekly=True, antigravity_cli='',
+                auto_check_updates=True, skipped_version='',
                 opencode_display='remaining', opencode_days=7,
                 opencode_show_go=True, opencode_show_rolling=True,
                 opencode_show_weekly=True, opencode_show_monthly=True,
@@ -21,7 +24,7 @@ DEFAULTS = dict(refresh_minutes=5, window='primary', display='remaining',
                 opencode_cli='', enabled_sources=['codex'],
                 menu_bar_items=[dict(provider='codex', meter='auto')])
 INTERVALS = (1, 2, 5, 10, 15, 30)
-SOURCES = ('codex', 'opencode', 'deepseek', 'claude')
+SOURCES = ('codex', 'opencode', 'deepseek', 'claude', 'antigravity')
 
 
 def validate(raw, *, allow_unknown_metrics=False):
@@ -34,18 +37,22 @@ def validate(raw, *, allow_unknown_metrics=False):
                              opencode_display=('remaining', 'used'), claude_display=('remaining', 'used'), opencode_days=(7, 30)).items():
         if result[key] not in choices or isinstance(result[key], bool):
             raise ValueError(f'无效设置：{key}')
-    for key in ('show_tokens', 'show_countdown', 'low_quota_warning', 'show_codex', 'show_opencode', 'show_deepseek',
-                'show_claude', 'codex_show_quota', 'codex_show_primary', 'codex_show_secondary', 'deepseek_show_breakdown', 'opencode_show_go', 'opencode_show_rolling', 'opencode_show_weekly', 'opencode_show_monthly',
+    for key in ('show_tokens', 'show_countdown', 'low_quota_warning', 'auto_check_updates',
+                'show_codex', 'show_opencode', 'show_deepseek',
+                'show_claude', 'show_antigravity', 'antigravity_show_gemini', 'antigravity_show_3p',
+                'antigravity_show_5h', 'antigravity_show_weekly',
+                'codex_show_quota', 'codex_show_primary', 'codex_show_secondary', 'deepseek_show_breakdown', 'opencode_show_go', 'opencode_show_rolling', 'opencode_show_weekly', 'opencode_show_monthly',
                 'opencode_show_stats', 'opencode_show_cost'):
         if not isinstance(result[key], bool):
             raise ValueError(f'无效设置：{key}')
     for key in ('refresh_minutes', 'stale_minutes', 'low_quota_threshold', 'opencode_days'):
         if type(result[key]) is not int:
             raise ValueError(f'无效设置：{key}')
-    if not result['show_codex'] and not result['show_opencode'] and not result['show_deepseek'] and not result['show_claude']:
+    if not any(result['show_' + name] for name in SOURCES):
         raise ValueError('至少保留一张卡片')
-    if not isinstance(result['opencode_cli'], str):
-        raise ValueError('无效设置：opencode_cli')
+    for key in ('opencode_cli', 'antigravity_cli', 'skipped_version'):
+        if not isinstance(result[key], str):
+            raise ValueError(f'无效设置：{key}')
     result['menu_bar_items'] = metrics.selection(result['menu_bar_items'], allow_unknown_metrics)
     if 'enabled_sources' not in raw:
         # Old card visibility and independently selected menu items both imply membership.

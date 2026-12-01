@@ -22,7 +22,8 @@ fi
 
 support_dir="$HOME/Library/Application Support/CodexUsage"
 mkdir -p "$support_dir" "$HOME/Applications"
-for source in codex_usage.py opencode_usage.py deepseek_usage.py claude_usage.py quota_api.py codex_routes.py settings.py metrics.py; do cp "$project_root/$source" "$support_dir/"; done
+for source in codex_usage.py opencode_usage.py deepseek_usage.py claude_usage.py antigravity_usage.py app_updater.py quota_api.py codex_routes.py settings.py metrics.py; do cp "$project_root/$source" "$support_dir/"; done
+if [[ -f "$project_root/VERSION" ]]; then cp "$project_root/VERSION" "$support_dir/VERSION"; fi
 # Remove files the earlier SwiftBar-based versions installed.
 rm -f "$support_dir/codex_action.sh" "$support_dir/codex-usage.5m.sh" "$support_dir/menu_icon"
 

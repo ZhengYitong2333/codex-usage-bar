@@ -67,6 +67,10 @@ cd codex-usage-bar
 
 在设置侧栏点「＋」添加 Claude，点「连接」接入 Claude Code 状态栏，再保存数据源。连接操作会立即更新本机 Claude Code 用户设置。已有状态栏继续接收原始输入并保留原有输出，点「断开」可恢复。状态栏在订阅会话收到响应后提供额度，本工具只保存窗口百分比、重置时间和采集时间。刷新菜单会读取最新本机记录，已过重置时间的窗口自动隐藏。可在「菜单栏外观」中选择 Claude 的 5 小时或每周额度。[Claude Code 状态栏字段](https://code.claude.com/docs/en/statusline)
 
+## Antigravity 订阅额度
+
+在设置侧栏点「＋」添加 Antigravity，即可复用本机已登录的 [Antigravity CLI](https://antigravity.google)（`agy`）主动查询各模型分组额度。查询仅执行只读命令 `agy -p /usage --output-format json`（不创建会话、不消耗模型 tokens），按 **Gemini 模型**与 **Claude / GPT** 两组分别展示 5 小时和每周额度与重置倒计时，并独立记住直连／代理线路两小时。可在“设置 → Antigravity”中勾选弹窗显示的模型分组与窗口，或在“设置 → 菜单栏”中任选 **Antigravity 主额度（自动，取当前最紧缺窗口）** 或各分组固定窗口。未登录时卡片提供“登录”按钮（在终端执行 `agy acp --login`）。
+
 ## DeepSeek 官方余额
 
 点开菜单栏弹层，在 **DeepSeek 官方余额 → 配置密钥** 中输入开放平台 API Key，选择“保存”。卡片按币种显示总余额、充值余额、赠送余额和余额不足提示。在“设置 → DeepSeek”可单独刷新余额、管理密钥，或关闭菜单栏弹窗中的充值与赠送明细。启用且已配置密钥时，余额随定时刷新、打开弹层及手动刷新更新。
@@ -111,7 +115,7 @@ OpenCode 用量行的悬停提示展示用量最高的前 5 个模型及 token �
 
 ## 原生设置
 
-首次安装默认添加 Codex。设置侧栏依次为“通用”“菜单栏”和已添加的数据源，记住上次查看的页面。点击侧栏底部“添加数据源”可加入 OpenCode、DeepSeek 或 Claude。
+首次安装默认添加 Codex。设置侧栏依次为“通用”“菜单栏”和已添加的数据源，记住上次查看的页面。点击侧栏底部“添加数据源”可加入 OpenCode、DeepSeek、Claude 或 Antigravity。
 
 - **通用**：统一刷新周期、剩余／已用、每日用量与趋势、重置时间格式及提醒。用量统计适用于 Codex 和 OpenCode，低额度提示适用于提供百分比额度的来源。
 - **菜单栏**：实时预览、已选项目列表、排序和添加入口；外观微调默认折叠。DeepSeek 可添加账户余额，显示货币金额，不受额度百分比选项影响；多币种优先显示人民币，否则显示接口返回的首个币种。
@@ -119,6 +123,21 @@ OpenCode 用量行的悬停提示展示用量最高的前 5 个模型及 token �
 - **自动保存**：普通控件修改后自动应用，连续编辑合并写入；CLI 路径在回车或离开输入框时保存。失败后保留编辑内容并提供重试，关闭窗口前完成待保存写入。密钥、连接和断开仍通过显式按钮操作。
 - **额度优先**：Codex 额度返回后立即更新，随后补齐每日用量和趋势；统计查询期间保留已有用量。关闭用量显示后跳过账户用量查询，额度和账户统计均成功时不再扫描本机日志。
 - **即时显示**：字体、排序、数字含义和重置格式的修改直接重绘，不重新查询额度；新增来源和统计范围等数据变化仅刷新受影响来源。恢复默认仅作用于当前页面。
+- **关于与自动更新**：参考 `capcap` 体验，启动后及每 6 小时静默检查 GitHub Releases 最新版本。发现新版本时在弹层顶部与右键菜单提示，提供毛玻璃浮层进度 HUD（检查 → 下载进度 → SHA-256 校验 → 自动覆盖安装并重启），并支持「跳过此版本」与在「设置 → 关于」手动检查或重置跳过记录。更新下载同样自动适配直连／代理线路。
+
+### 版本发布推送（维护者）
+
+推送语义化版本标签即可由 [release.yml](.github/workflows/release.yml) 自动测试、编译 Apple Silicon + Intel 通用二进制（Universal `.zip` + `.sha256` 校验文件）并发布到 GitHub Releases，所有客户端会自动收到更新推送：
+
+```bash
+./script/release.sh 2.1.0 --push
+```
+
+也可在本地打包验证：
+
+```bash
+./script/package_release.sh --current-arch
+```
 
 升级时将原卡片和已选菜单栏指标的来源合并为 `enabled_sources`，保留选择与顺序。共用显示规则沿用原 Codex 的 `display`、`show_tokens`，旧来源专属字段同步为兼容别名。
 设置保存在 `~/Library/Application Support/CodexUsage/settings.json`，不随仓库分发。
@@ -172,7 +191,8 @@ python3 codex_usage.py                     # 终端可读摘要
 python3 codex_usage.py --json              # 原始统计
 python3 codex_usage.py --ui-json           # 菜单栏应用使用的视图模型
 python3 codex_usage.py --opencode-json     # OpenCode 额度与统计
-python3 codex_usage.py --metrics           # 查询两家额度，输出统一指标读数
+python3 codex_usage.py --antigravity-json  # Antigravity 模型分组额度
+python3 codex_usage.py --metrics           # 查询额度，输出统一指标读数
 python3 codex_usage.py --metrics --catalog # 离线读取指标定义，不查询额度
 python3 codex_usage.py --local-only --json # 只读本机日志
 ```
@@ -180,6 +200,10 @@ python3 codex_usage.py --local-only --json # 只读本机日志
 ```text
 codex_usage.py         日志统计、接口与视图模型的整合
 opencode_usage.py      OpenCode stats 与 Go/Console 额度读取
+antigravity_usage.py   Antigravity CLI 额度查询与分组归一化
+AntigravityUsage.swift Antigravity 模型数据与弹窗过滤
+app_updater.py         GitHub Releases 版本检查、下载校验与原子安装
+AppUpdater.swift       更新状态管理与毛玻璃进度 HUD
 quota_api.py           App Server 初始化、额度读取与归一化
 settings.py           设置校验与持久化
 metrics.py            指标目录、旧配置迁移与额度术语

@@ -20,7 +20,7 @@ artwork = 0
 brand_artwork = {
     'Resources/Brands/' + name for name in (
         'codex-light.png', 'codex-dark.png', 'opencode-light.png',
-        'opencode-dark.png', 'deepseek.ico', 'claude.ico')
+        'opencode-dark.png', 'deepseek.ico', 'claude.ico', 'antigravity.png')
 }
 for entry in filter(None, tracked):
     metadata, name = entry.split('\t', 1)
