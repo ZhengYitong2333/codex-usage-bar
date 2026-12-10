@@ -215,9 +215,26 @@ class AntigravityUsageTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsInstance(antigravity_usage._classify_error(text), antigravity_usage.ConnectionFailure)
         for text in ('401 Unauthorized', 'oauth2: invalid_grant', 'OAuth token expired',
-                     'missing credentials', 'not signed in'):
+                     'missing credentials', 'not signed in',
+                     'Print mode: triggering interactive OAuth'):
             with self.subTest(text=text):
                 self.assertIsInstance(antigravity_usage._classify_error(text), antigravity_usage.AuthError)
+
+    def test_usage_subcommand_reports_sign_in_without_oauth_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(codex_routes, 'ANTIGRAVITY_ROUTE_FILE', Path(folder) / 'route.json'), \
+                 patch.object(codex_routes, 'proxy_settings', return_value=('http://127.0.0.1:7890', '')), \
+                 patch.object(antigravity_usage, 'find_antigravity', return_value='/example/agy'), \
+                 patch.object(antigravity_usage.subprocess, 'run',
+                              return_value=subprocess.CompletedProcess(
+                                  [], 1,
+                                  'Please sign in to view account usage. '
+                                  'Launch the CLI without arguments to sign in.', '')) as run:
+                model = antigravity_usage.query()
+        self.assertEqual(run.call_args.args[0][1:], ['usage', '--json'])
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(model['auth_required'])
+        self.assertIn('登录', model['error'])
 
     def test_oauth_limit_denial_and_invalid_grant_do_not_retry_routes(self):
         for text, auth_required, message in (

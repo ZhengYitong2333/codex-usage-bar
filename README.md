@@ -69,7 +69,7 @@ cd codex-usage-bar
 
 ## Antigravity 订阅额度
 
-在设置侧栏点「＋」添加 Antigravity，即可复用本机已登录的 [Antigravity CLI](https://antigravity.google)（`agy`）主动查询各模型分组额度。查询仅执行只读命令 `agy -p /usage --output-format json`（不创建会话、不消耗模型 tokens），按 **Gemini 模型**与 **Claude / GPT** 两组分别展示 5 小时和每周额度与重置倒计时，并独立记住直连／代理线路两小时。可在“设置 → Antigravity”中勾选弹窗显示的模型分组与窗口，或在“设置 → 菜单栏”中任选 **Antigravity 主额度（自动，取当前最紧缺窗口）** 或各分组固定窗口。未登录时卡片提供“登录”按钮（在终端执行 `agy acp --login`）。
+在设置侧栏点「＋」添加 Antigravity，即可复用本机已登录的 [Antigravity CLI](https://antigravity.google)（`agy`）主动查询各模型分组额度。查询仅执行只读命令 `agy usage --json`（不创建会话、不消耗模型 tokens），按 **Gemini 模型**与 **Claude / GPT** 两组分别展示 5 小时和每周额度与重置倒计时，并独立记住直连／代理线路两小时。未登录时命令只返回登录提示，不会在后台弹出浏览器授权页。可在“设置 → Antigravity”中勾选弹窗显示的模型分组与窗口，或在“设置 → 菜单栏”中任选 **Antigravity 主额度（自动，取当前最紧缺窗口）** 或各分组固定窗口。未登录时卡片提供“登录”按钮（在终端执行 `agy acp --login`）。
 
 ## DeepSeek 官方余额
 

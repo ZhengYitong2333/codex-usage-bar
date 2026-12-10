@@ -106,7 +106,8 @@ def _classify_error(text):
             '401', 'unauthorized', 'unauthenticated', 'not logged',
             'not authenticated', 'login required', 'sign in', 'please log in',
             'invalid_grant', 'invalid_token', 'expired_token', 'token expired',
-            'token has expired', 'invalid credentials', 'missing credentials', 'not signed in')):
+            'token has expired', 'invalid credentials', 'missing credentials',
+            'not signed in', 'interactive oauth', 'oauth authentication flow')):
         return AuthError('Antigravity 登录状态不可用，请在终端中登录 agy')
     if any(word in message for word in ('429', 'too many requests', 'resource_exhausted',
                                         'resource exhausted', 'rate limit')):
@@ -145,14 +146,18 @@ def _extract_json(text):
 
 
 def fetch_usage(cli=None, timeout=15):
-    """Query Antigravity quotas via `agy -p /usage --output-format json`."""
+    """Query Antigravity quotas via `agy usage --json`.
+
+    The dedicated `usage` subcommand reports a sign-in error instead of
+    falling back to interactive OAuth, so background refreshes never open
+    a browser tab when the stored token cannot be validated.
+    """
     binary = find_antigravity(cli)
 
     def request(env):
         try:
             completed = subprocess.run(
-                [binary, '-p', '/usage', '--output-format', 'json',
-                 '--print-timeout', f'{max(1, int(timeout))}s'],
+                [binary, 'usage', '--json'],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 timeout=timeout + 4, env=env,
             )
@@ -175,8 +180,9 @@ def fetch_usage(cli=None, timeout=15):
                 parts.append(completed.stdout)
             raise _classify_error('\n'.join(parts))
         if payload is None:
-            if completed.stderr:
-                raise _classify_error(completed.stderr)
+            output = '\n'.join(part for part in (completed.stdout, completed.stderr) if part)
+            if output:
+                raise _classify_error(output)
             raise AntigravityError('无法解析 Antigravity 额度数据')
         return payload
 
