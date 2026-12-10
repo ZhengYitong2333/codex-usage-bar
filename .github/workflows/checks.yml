@@ -4,7 +4,8 @@ permissions:
   contents: read
 jobs:
   python:
-    runs-on: ubuntu-latest
+    # 安装更新依赖 macOS 的 ditto/xattr，测试需与应用目标平台一致。
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
