@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -110,6 +111,7 @@ class AppUpdaterTests(unittest.TestCase):
             with patch.object(app_updater, 'fetch_latest_release', return_value=draft):
                 self.assertEqual(app_updater.check_update(current='2.1.0', config_path=config)['status'], 'up_to_date')
 
+    @unittest.skipUnless(sys.platform == 'darwin', '安装解压依赖 macOS 的 /usr/bin/ditto')
     def test_install_verifies_sha256_blocks_zip_slip_and_preserves_user_data(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
