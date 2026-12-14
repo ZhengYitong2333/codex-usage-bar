@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Check, download, verify, and install GitHub Release updates for Codex Usage Bar."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -266,7 +267,7 @@ def check_update(*, current=None, include_skipped=False, release_url=LATEST_RELE
         'asset_url': asset_url,
         'asset_size': asset_size,
         'sha256_url': sha_url,
-        'can_auto_install': asset_url is not None,
+        'can_auto_install': asset_url is not None and sha_url is not None,
         'error': None,
     }
 
@@ -392,29 +393,71 @@ def find_payload_root(extracted_dir):
     raise UpdateError('安装包缺少必要的应用或脚本文件')
 
 
-def _replace_bundle(staged_app, target_app):
-    target_app.parent.mkdir(parents=True, exist_ok=True)
-    backup = target_app.parent / f'.{target_app.name}.backup-{os.getpid()}'
-    temp_target = target_app.parent / f'.{target_app.name}.new-{os.getpid()}'
-    for stale in (backup, temp_target):
-        if stale.exists():
-            shutil.rmtree(stale)
-    subprocess.run(['/usr/bin/ditto', str(staged_app), str(temp_target)], check=True)
-    subprocess.run(['/usr/bin/xattr', '-dr', 'com.apple.quarantine', str(temp_target)],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    had_existing = target_app.exists()
+def _commit_install(replacements):
+    """Keep every original until the entire set of staged files is in place."""
+    changes = []
     try:
-        if had_existing:
-            target_app.rename(backup)
-        temp_target.rename(target_app)
+        for staged, target in replacements:
+            backup = staged.with_name(staged.name + '.old')
+            if target.exists():
+                target.rename(backup)
+            else:
+                backup = None
+            changes.append((staged, target, backup))
+            staged.rename(target)
     except OSError:
-        if not target_app.exists() and backup.exists():
-            backup.rename(target_app)
-        if temp_target.exists():
-            shutil.rmtree(temp_target, ignore_errors=True)
+        failures = []
+        for staged, target, backup in reversed(changes):
+            try:
+                if target.exists():
+                    target.rename(staged)
+                if backup is not None:
+                    backup.rename(target)
+            except OSError:
+                failures.append(target.name)
+        if failures:
+            raise UpdateError('未能完整恢复旧版本，已保留临时目录，请检查：' + '、'.join(failures)) from None
         raise
-    if backup.exists():
-        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _stage_install(root, scripts_dir, app_dir, support_dir, version):
+    missing = [name for name in RUNTIME_SCRIPTS if not (scripts_dir / name).is_file()]
+    if missing:
+        raise UpdateError('安装包缺少运行脚本：' + '、'.join(missing))
+    version_file = root / 'VERSION'
+    package_version = version_file.read_text().strip() if version_file.is_file() else version
+    if not normalized_version(package_version) or (version and normalized_version(package_version) != normalized_version(version)):
+        raise UpdateError('安装包版本缺失或不匹配')
+
+    # Stage beside each destination so renames work across separate volumes.
+    staging = []
+    try:
+        for folder in (support_dir, app_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+            staging.append(Path(tempfile.mkdtemp(prefix='.codex-update-', dir=str(folder))))
+        scripts, apps = staging
+        replacements = []
+        for name in RUNTIME_SCRIPTS:
+            preferences.atomic_write(scripts / name, (scripts_dir / name).read_text(), mode=0o644)
+            replacements.append((scripts / name, support_dir / name))
+        for name, _ in APP_BUNDLES:
+            staged = apps / name
+            subprocess.run(['/usr/bin/ditto', str(root / name), str(staged)], check=True)
+            subprocess.run(['/usr/bin/xattr', '-dr', 'com.apple.quarantine', str(staged)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            replacements.append((staged, app_dir / name))
+        preferences.atomic_write(scripts / 'VERSION', package_version + '\n', mode=0o644)
+        replacements.append((scripts / 'VERSION', support_dir / 'VERSION'))
+        with (support_dir / '.install.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _commit_install(replacements)
+    except UpdateError:
+        # Rollback itself failed. Do not remove the remaining originals.
+        staging.clear()
+        raise
+    finally:
+        for folder in staging:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def install_from_archive(archive_path, *, app_dir, support_dir, version=None, emit=None):
@@ -443,22 +486,10 @@ def install_from_archive(archive_path, *, app_dir, support_dir, version=None, em
 
         root, scripts_dir = find_payload_root(extracted)
         report('installing', '正在安装更新…', 0.92)
-        support_dir.mkdir(parents=True, exist_ok=True)
-        for name in RUNTIME_SCRIPTS:
-            source = scripts_dir / name
-            if source.is_file():
-                preferences.atomic_write(support_dir / name, source.read_text(), mode=0o644)
-        version_file = root / 'VERSION'
-        if version_file.is_file():
-            preferences.atomic_write(support_dir / 'VERSION', version_file.read_text().strip() + '\n', mode=0o644)
-        elif version:
-            preferences.atomic_write(support_dir / 'VERSION', version.strip() + '\n', mode=0o644)
-
         try:
-            for bundle_name, _ in APP_BUNDLES:
-                _replace_bundle(root / bundle_name, app_dir / bundle_name)
-        except (OSError, subprocess.CalledProcessError):
-            raise UpdateError('安装应用失败，请检查目标目录写入权限') from None
+            _stage_install(root, scripts_dir, app_dir, support_dir, version)
+        except (OSError, UnicodeError, subprocess.CalledProcessError):
+            raise UpdateError('安装应用失败，已保留原版本，请检查目标目录写入权限') from None
 
         # Clear skipped_version once an update succeeds.
         try:
@@ -481,6 +512,9 @@ def install_update(*, asset_url, version=None, sha256_url=None, asset_size=None,
             payload.update(extra)
             emit(payload)
 
+    if not sha256_url:
+        raise UpdateError('缺少 SHA-256 校验文件，请前往发布页手动下载')
+    validate_url(sha256_url)
     app_dir = Path(app_dir) if app_dir else Path.home() / 'Applications'
     support_dir = Path(support_dir) if support_dir else preferences.SUPPORT
     with tempfile.TemporaryDirectory(prefix='codex-usage-update-') as temp_dir:
@@ -488,20 +522,17 @@ def install_update(*, asset_url, version=None, sha256_url=None, asset_size=None,
         report('downloading', '正在下载更新安装包…', 0.0, downloaded=0, total=asset_size)
 
         def on_progress(downloaded, total, ratio):
-            scaled = (ratio * 0.78) if ratio is not None else None
-            report('downloading', '正在下载更新安装包…', scaled, downloaded=downloaded, total=total)
+            report('downloading', '正在下载更新安装包…', ratio, downloaded=downloaded, total=total)
 
         _download_file(asset_url, archive, total_size=asset_size, on_progress=on_progress)
 
-        if sha256_url:
-            report('verifying', '正在校验安装包完整性…', 0.80)
-            expected = parse_sha256(_fetch_text(sha256_url))
-            if not expected:
-                raise UpdateError('校验文件格式无效，已中止安装')
-            actual = file_sha256(archive)
-            if actual != expected:
-                raise UpdateError('安装包 SHA-256 校验未通过，已中止安装')
-
+        report('verifying', '正在校验安装包完整性…', 0.80)
+        expected = parse_sha256(_fetch_text(sha256_url))
+        if not expected:
+            raise UpdateError('校验文件格式无效，已中止安装')
+        actual = file_sha256(archive)
+        if actual != expected:
+            raise UpdateError('安装包 SHA-256 校验未通过，已中止安装')
         installed_app = install_from_archive(
             archive, app_dir=app_dir, support_dir=support_dir, version=version, emit=emit
         )

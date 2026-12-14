@@ -34,6 +34,47 @@ class UsageTests(unittest.TestCase):
             self.assertIn('input_tokens', data['history'][-1])
             self.assertIn('output_tokens', data['history'][-1])
 
+    def test_reverse_scan_skips_large_tail_and_malformed_events(self):
+        now = dt.datetime.now()
+        def event(used, info, when=now):
+            return json.dumps({'timestamp': when.isoformat(), 'type': 'event_msg',
+                               'payload': {'type': 'token_count', 'info': info,
+                                           'rate_limits': {'primary': {'used_percent': used}}}})
+        def counters(total):
+            return {'total_token_usage': {'total_tokens': total}, 'last_token_usage': {'total_tokens': 3}}
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            logs = home / 'sessions'
+            logs.mkdir()
+            (logs / 'older.jsonl').write_text(event(65, 'bad', now - dt.timedelta(seconds=10)))
+            lines = [event(12, counters(100)), '["token_count"]', '{"type":"event_msg","payload":["token_count"]}',
+                     event(13, {'total_token_usage': {'total_tokens': 102, 'input_tokens': 'bad'}}),
+                     event(14, counters(105)), event(15, 'bad'),
+                     json.dumps({'text': 'x' * 524180}), '{"payload":"token_count"']
+            (logs / 'newer.jsonl').write_text('\n'.join(lines))
+            full = collect(home, now.timestamp())
+            self.assertEqual(full['today']['total_tokens'], 8)
+            self.assertEqual(full['latest']['limits']['primary']['used_percent'], 15)
+            self.assertEqual(collect(home, now.timestamp(), tail_only=True)['latest'], full['latest'])
+            with patch.object(codex_usage.quota_api, 'query', side_effect=codex_usage.quota_api.AuthError('offline')):
+                for enabled in (True, False):
+                    data = codex_usage.collect_usage(home, include_tokens=enabled)
+                    self.assertEqual(ui_model(data, {'show_tokens': enabled})['headline']['amount'], 85)
+
+    def test_out_of_range_reset_does_not_discard_quota(self):
+        limits = {'primary': {'used_percent': 20, 'resets_at': 10**18}}
+        model = ui_model({'refreshed_at': 100, 'latest': {'timestamp': 100, 'limits': limits},
+                          'today': {'total_tokens': 0}, 'skipped_files': 0})
+        self.assertEqual(model['headline']['amount'], 80)
+        self.assertIsNone(model['windows'][0]['resets_at'])
+
+    def test_hidden_tokens_do_not_claim_local_statistics(self):
+        with patch.object(codex_usage.quota_api, 'query', return_value={
+                'timestamp': 100, 'limits': {'primary': {'used_percent': 20}}}):
+            model = ui_model(codex_usage.collect_usage(Path('.'), include_tokens=False), {'show_tokens': False})
+        self.assertIsNone(model['tokens_source'])
+        self.assertEqual(model['source'], 'Codex 查询接口')
+
     def test_expired_window_and_no_data(self):
         self.assertIsNone(window_text({'used_percent': 90, 'resets_at': 10}, 20)[1])
         with tempfile.TemporaryDirectory() as root:

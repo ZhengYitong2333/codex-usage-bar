@@ -60,6 +60,23 @@ final class UpdateManager: ObservableObject {
     @Published private(set) var lastCheckedAt: Date?
     @Published var bannerDismissed = false
 
+    private struct CheckRecord: Codable, Equatable {
+        var version: String
+        var attempted: Date
+        var succeeded: Date?
+        var result: AppUpdateInfo?
+        var failure: String?
+    }
+    private static let checkKey = "updateCheckRecord"
+    private static let checkChanged = Notification.Name("local.codexusage.updateCheckChanged")
+    private var observer: AnyCancellable?
+    private var record: CheckRecord?
+    private var skippedVersion: String?
+    @Published private(set) var lastCheckError: String?
+    private let now: () -> Date
+    private let history: UserDefaults
+    private var manualResultRequested = false
+    private var checkHUDRequested = false
     private let updaterScript: URL
     private let settingsScript: URL
     private var activeProcess: Process?
@@ -91,27 +108,96 @@ final class UpdateManager: ObservableObject {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
     }
 
-    init(updaterScript: URL? = nil, settingsScript: URL = SettingsPayload.script) {
+    init(updaterScript: URL? = nil, settingsScript: URL = SettingsPayload.script,
+         history: UserDefaults = UserDefaults(suiteName: "local.codexusage.updates")!,
+         now: @escaping () -> Date = Date.init) {
+        self.history = history
+        self.now = now
         self.settingsScript = settingsScript
         self.updaterScript = updaterScript ?? settingsScript.deletingLastPathComponent()
             .appendingPathComponent("app_updater.py")
+        syncHistory()
+        observer = DistributedNotificationCenter.default().publisher(for: Self.checkChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncHistory() }
+    }
+
+    func syncHistory() {
+        guard !phase.isBusy, let data = history.data(forKey: Self.checkKey),
+              let saved = try? JSONDecoder().decode(CheckRecord.self, from: data),
+              saved.version == Self.currentVersion, saved != record else { return }
+        applyRecord(saved, manual: false)
+    }
+
+    private func applyRecord(_ saved: CheckRecord, manual: Bool) {
+        let newSuccess = saved.succeeded != record?.succeeded
+        record = saved
+        lastCheckedAt = saved.succeeded
+        lastCheckError = saved.failure
+        let info = saved.result
+        let skipped = skippedVersion ?? info?.skippedVersion
+        if let info, info.isUpdateAvailable, manual || info.latestVersion != skipped {
+            if availableUpdate?.latestVersion != info.latestVersion || newSuccess || manual { bannerDismissed = false }
+            availableUpdate = info
+            phase = .available(info)
+        } else {
+            availableUpdate = nil
+            phase = manual ? .upToDate(version: saved.version) : .idle
+            if !manual { dismissHUD() }
+        }
+    }
+
+    private func finishCheck(_ result: AppUpdateInfo?, version: String) {
+        let manual = manualResultRequested
+        let date = now()
+        var saved = record ?? CheckRecord(version: version, attempted: date)
+        saved.attempted = date
+        if let result, result.isUpdateAvailable || result.status == "up_to_date" || result.status == "skipped" {
+            saved.succeeded = date
+            saved.result = result
+            saved.failure = nil
+            applyRecord(saved, manual: manual)
+            if checkHUDRequested && availableUpdate == nil { scheduleHUDDismiss(after: 2.2) }
+        } else {
+            let error = result?.error ?? "无法检查更新，请稍后重试"
+            saved.failure = error
+            record = saved
+            lastCheckError = error
+            phase = manual ? .failed(message: error, releaseURL: result?.releasePageURL)
+                           : availableUpdate.map(UpdatePhase.available) ?? .idle
+        }
+        if let data = try? JSONEncoder().encode(saved) {
+            history.set(data, forKey: Self.checkKey)
+            DistributedNotificationCenter.default().post(name: Self.checkChanged, object: nil)
+        }
     }
 
     func checkForUpdates(manual: Bool, showHUD: Bool = false) {
+        if case .checking = phase {
+            manualResultRequested = manualResultRequested || manual
+            checkHUDRequested = checkHUDRequested || showHUD
+            if showHUD { presentHUD() }
+            return
+        }
         guard !phase.isBusy else {
             if showHUD { presentHUD() }
             return
         }
-        autoDismissTask?.cancel()
-        if manual {
-            phase = .checking
-            if showHUD { presentHUD() }
+        syncHistory()
+        if !manual, let record {
+            let date = now()
+            if let last = record.succeeded, Calendar.autoupdatingCurrent.isDate(last, inSameDayAs: date) { return }
+            if record.failure != nil, (0..<300).contains(date.timeIntervalSince(record.attempted)) { return }
         }
+        manualResultRequested = manual
+        checkHUDRequested = showHUD
+        autoDismissTask?.cancel()
+        phase = .checking
+        if showHUD { presentHUD() }
         let script = updaterScript
         let current = Self.currentVersion
         DispatchQueue.global(qos: .utility).async {
-            var args = ["check", "--current", current]
-            if manual { args.append("--include-skipped") }
+            let args = ["check", "--current", current, "--include-skipped"]
             let result: AppUpdateInfo?
             if let data = try? pythonOutput(script: script, arguments: args) {
                 let decoder = JSONDecoder()
@@ -120,48 +206,16 @@ final class UpdateManager: ObservableObject {
             } else {
                 result = nil
             }
-            DispatchQueue.main.async {
-                self.lastCheckedAt = Date()
-                guard let info = result else {
-                    if manual {
-                        self.phase = .failed(message: "无法检查更新，请稍后重试", releaseURL: nil)
-                        if showHUD { self.presentHUD() }
-                    }
-                    return
-                }
-                switch info.status {
-                case "update_available":
-                    self.availableUpdate = info
-                    self.bannerDismissed = false
-                    self.phase = .available(info)
-                    if showHUD { self.presentHUD() }
-                case "up_to_date":
-                    self.availableUpdate = nil
-                    if manual {
-                        self.phase = .upToDate(version: info.currentVersion)
-                        if showHUD {
-                            self.presentHUD()
-                            self.scheduleHUDDismiss(after: 2.2)
-                        }
-                    } else if case .available = self.phase {
-                        self.phase = .idle
-                    }
-                case "skipped":
-                    self.availableUpdate = nil
-                    if !manual && !showHUD {
-                        self.phase = .idle
-                    }
-                default:
-                    if manual {
-                        self.phase = .failed(message: info.error ?? "检查更新失败", releaseURL: info.releasePageURL)
-                        if showHUD { self.presentHUD() }
-                    }
-                }
-            }
+            DispatchQueue.main.async { self.finishCheck(result, version: current) }
         }
     }
 
     func presentAvailableUpdate() {
+        if case .checking = phase {
+            checkForUpdates(manual: true, showHUD: true)
+            return
+        }
+        if phase.isBusy { presentHUD(); return }
         guard let info = availableUpdate else {
             checkForUpdates(manual: true, showHUD: true)
             return
@@ -173,7 +227,7 @@ final class UpdateManager: ObservableObject {
 
     func startInstall(_ info: AppUpdateInfo, showHUD: Bool = true) {
         guard !phase.isBusy else { return }
-        guard info.canAutoInstall, let assetUrl = info.assetUrl, let version = info.latestVersion else {
+        guard info.canAutoInstall, let sha = info.sha256Url, let assetUrl = info.assetUrl, let version = info.latestVersion else {
             NSWorkspace.shared.open(info.releasePageURL)
             dismissHUD()
             return
@@ -187,7 +241,7 @@ final class UpdateManager: ObservableObject {
         let supportDir = settingsScript.deletingLastPathComponent().path
         var args = ["install", "--url", assetUrl, "--version", version,
                     "--app-dir", appDir, "--support-dir", supportDir, "--relaunch"]
-        if let sha = info.sha256Url { args += ["--sha256-url", sha] }
+        args += ["--sha256-url", sha]
         if let size = info.assetSize { args += ["--size", String(size)] }
 
         DispatchQueue.global(qos: .utility).async {
@@ -268,17 +322,18 @@ final class UpdateManager: ObservableObject {
     func skipVersion(_ version: String) {
         autoDismissTask?.cancel()
         let script = settingsScript
-        let payload = try? JSONSerialization.data(withJSONObject: ["skipped_version": version])
-        availableUpdate = nil
-        bannerDismissed = true
-        phase = .idle
-        dismissHUD()
-        guard let payload else { return }
-        DispatchQueue.global(qos: .utility).async {
-            _ = try? pythonOutput(script: script, arguments: ["--save-settings"], input: payload)
-            DispatchQueue.main.async {
+        Task {
+            do {
+                try await Task.detached {
+                    let data = try JSONSerialization.data(withJSONObject: ["skipped_version": version])
+                    _ = try pythonOutput(script: script, arguments: ["--save-settings"], input: data)
+                }.value
+                syncSkippedVersion(version)
                 DistributedNotificationCenter.default().post(
-                    name: Notification.Name("local.codexusage.settingsChanged"), object: nil)
+                    name: Notification.Name("local.codexusage.settingsChanged"), object: nil,
+                    userInfo: ["skipped_version": version])
+            } catch {
+                if !phase.isBusy { phase = .failed(message: "未能保存跳过记录，请重试", releaseURL: nil) }
             }
         }
     }
@@ -290,13 +345,10 @@ final class UpdateManager: ObservableObject {
 
     func syncSkippedVersion(_ skipped: String) {
         let cleaned = skipped.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, availableUpdate?.latestVersion == cleaned else { return }
-        availableUpdate = nil
-        bannerDismissed = true
-        if case .available = phase {
-            phase = .idle
-            dismissHUD()
-        }
+        guard skippedVersion != cleaned || availableUpdate?.latestVersion == cleaned else { return }
+        skippedVersion = cleaned
+        guard !phase.isBusy, let record, record.result?.isUpdateAvailable == true else { return }
+        applyRecord(record, manual: false)
     }
 
     func presentHUD() {
@@ -412,8 +464,9 @@ private final class UpdateHUDController {
     private func position(_ panel: NSPanel) {
         let fitting = panel.contentView?.fittingSize ?? NSSize(width: 340, height: 140)
         let size = NSSize(width: max(300, fitting.width), height: max(84, fitting.height))
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let origin = NSPoint(x: screen.midX - size.width / 2, y: screen.maxY - size.height - 96)
+        let display = panel.isVisible ? panel.screen : NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+        let screen = (display ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let origin = NSPoint(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 }
@@ -442,6 +495,7 @@ struct UpdateHUDView: View {
                     Text("正在检查更新…")
                         .font(.system(size: 13, weight: .medium))
                     Spacer()
+                    Button("关闭", action: onClose).controlSize(.small)
                 }
             case .upToDate(let version):
                 HStack(spacing: 10) {

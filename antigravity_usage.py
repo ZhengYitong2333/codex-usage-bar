@@ -25,6 +25,10 @@ class AuthError(AntigravityError):
     """The Antigravity account is not signed in or its session expired."""
 
 
+class VerificationRequired(AntigravityError):
+    """The CLI needs an account check in the browser, not another login."""
+
+
 class ConnectionFailure(AntigravityError):
     """A transport failure for which another network route may work."""
 
@@ -102,6 +106,11 @@ def find_antigravity(cli=None):
 
 def _classify_error(text):
     message = str(text or '').lower()
+    # The CLI includes a private verification URL and may also suggest signing in again.
+    if 'verify your account' in message or 'account verification required' in message:
+        return VerificationRequired('请在终端运行 agy usage --json，打开验证链接完成 Google 账号验证后刷新')
+    if 'not eligible for antigravity' in message:
+        return AntigravityError('当前 Google 账号不符合 Antigravity 使用条件，请检查账号资格')
     if any(word in message for word in (
             '401', 'unauthorized', 'unauthenticated', 'not logged',
             'not authenticated', 'login required', 'sign in', 'please log in',
@@ -340,7 +349,8 @@ def normalize(payload, *, display='remaining', show_countdown=True, now=None):
         WINDOW_ORDER.get(item['window'], 2),
         item['key'],
     ))
-    chosen = min(menu_bar_meters, key=lambda item: (
+    active = [item for item in menu_bar_meters if item['resets_at'] is None or item['resets_at'] > now]
+    chosen = min(active, default=None, key=lambda item: (
         item['remaining'],
         WINDOW_ORDER.get(item['window'], 2),
         GROUP_ORDER.get(item['group_key'], 2),
@@ -355,7 +365,7 @@ def normalize(payload, *, display='remaining', show_countdown=True, now=None):
         'amount': chosen['amount'],
         'resets_at': chosen['resets_at'],
         'reset_text': chosen['reset_text'],
-    }
+    } if chosen else None
     return {
         'available': True,
         'reason': None,
@@ -389,6 +399,8 @@ def query(*, display='remaining', cli=None, show_countdown=True, timeout=15):
         return normalize(payload, display=display, show_countdown=show_countdown)
     except NotFoundError as error:
         return empty(str(error), available=False)
+    except VerificationRequired as error:
+        return {**empty(error=str(error), available=True), 'verification_required': True}
     except AuthError as error:
         return empty(error=str(error), auth_required=True, available=True)
     except AntigravityError as error:

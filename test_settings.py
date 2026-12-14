@@ -1,6 +1,8 @@
 from pathlib import Path
 import json
 import subprocess
+import sys
+import time
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,36 @@ from codex_usage import ui_model
 
 
 class SettingsTests(unittest.TestCase):
+    def test_processes_merge_settings_under_the_same_lock(self):
+        script = """
+import json, settings, sys, time
+from pathlib import Path
+path = Path(sys.argv[1])
+write = settings.atomic_write
+def delayed_write(*args, **kwargs):
+    path.with_suffix('.ready').touch()
+    time.sleep(.35)
+    write(*args, **kwargs)
+settings.atomic_write = delayed_write
+settings.save(json.loads(sys.argv[2]), path)
+"""
+        changes = [{'display': 'used'}, {'skipped_version': '2.2.0'}]
+        for first, second in (changes, changes[::-1]):
+            with tempfile.TemporaryDirectory() as folder:
+                config = Path(folder) / 'settings.json'
+                settings.save({}, config)
+                with subprocess.Popen([sys.executable, '-c', script, str(config), json.dumps(first)],
+                                      cwd=Path(__file__).parent) as proc:
+                    deadline = time.monotonic() + 4
+                    while not config.with_suffix('.ready').exists() and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertTrue(config.with_suffix('.ready').exists())
+                    settings.save(second, config)
+                    self.assertEqual(proc.wait(timeout=4), 0)
+                data = settings.read(config)
+                self.assertEqual(data['display'], 'used')
+                self.assertEqual(data['skipped_version'], '2.2.0')
+
     def test_invalid_values(self):
         for raw in ({'refresh_minutes': 0}, {'refresh_minutes': 1.0}, {'refresh_minutes': True},
                     {'window': 'daily'}, {'show_tokens': 'false'}, {'value_size': 100},

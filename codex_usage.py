@@ -16,38 +16,57 @@ import metrics
 def timestamp(value):
     try:
         return dt.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
         return None
 
 
 def number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return type(value) in (int, float) and abs(value) <= 2**63 - 1 and math.isfinite(value)
 
 
-def read_tail(path, size=262144):
-    """The last chunk of a rollout file; enough to find its newest events."""
-    try:
-        with path.open('rb') as stream:
-            stream.seek(0, os.SEEK_END)
-            length = stream.tell()
-            stream.seek(max(0, length - size))
-            data = stream.read()
-    except OSError:
-        return None
-    if length > size:
-        # Drop the partial first line the seek may have landed inside.
-        cut = data.find(b'\n')
-        if cut >= 0:
-            data = data[cut + 1:]
-    return data.splitlines()
+def reverse_token_lines(stream, size=262144):
+    """Skip blocks without token events, but always join their boundary lines."""
+    position = stream.seek(0, os.SEEK_END)
+    fragments = []
+    while position:
+        length = min(size, position)
+        position -= length
+        stream.seek(position)
+        block = stream.read(length)
+        first = block.find(b'\n')
+        if first < 0:
+            fragments.append(block)
+            continue
+        last = block.rfind(b'\n')
+        yield block[last + 1:] + b''.join(reversed(fragments))
+        fragments.clear()
+        if block.find(b'"token_count"', first + 1, last) >= 0:
+            yield from reversed(block[first + 1:last].split(b'\n'))
+        fragments.append(block[:first])
+    if fragments:
+        yield b''.join(reversed(fragments))
+
+
+def token_events(stream, now, tail_only):
+    for line in reverse_token_lines(stream) if tail_only else stream:
+        if b'"token_count"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get('type') != 'event_msg':
+            continue
+        payload = event.get('payload')
+        if not isinstance(payload, dict) or payload.get('type') != 'token_count':
+            continue
+        when = timestamp(event.get('timestamp'))
+        if when is not None and when <= now + 60:
+            yield when, payload
 
 
 def collect(home, now, tail_only=False):
-    """Scan the local rollouts.
-
-    `tail_only` reads only the end of each file, which is enough to find the
-    newest quota snapshot but not to rebuild the daily token history.
-    """
+    """Stream daily counters or search backwards for each rollout's last quota."""
     today = dt.datetime.fromtimestamp(now).date()
     days = [today - dt.timedelta(days=offset) for offset in range(6, -1, -1)]
     keys = ('input_tokens', 'cached_input_tokens', 'output_tokens', 'total_tokens')
@@ -63,35 +82,25 @@ def collect(home, now, tail_only=False):
             seen.add(path.name)
             previous = None
             try:
-                if tail_only:
-                    lines = read_tail(path)
-                    if lines is None:
-                        raise OSError(path)
-                else:
-                    with path.open('rb') as stream:
-                        lines = list(stream)
-                for line in lines:
-                        if b'"token_count"' not in line:
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except (ValueError, UnicodeError):
-                            continue  # An active rollout can end with a partial JSON line.
-                        payload = event.get('payload') or {}
-                        if event.get('type') != 'event_msg' or payload.get('type') != 'token_count':
-                            continue
-                        when = timestamp(event.get('timestamp'))
-                        if when is None or when > now + 60:
-                            continue
+                with path.open('rb') as stream:
+                    for when, payload in token_events(stream, now, tail_only):
                         limits = payload.get('rate_limits')
                         if isinstance(limits, dict) and limits.get('limit_id') in (None, 'codex'):
                             windows = {k: limits.get(k) for k in ('primary', 'secondary')}
                             if any(isinstance(w, dict) and number(w.get('used_percent')) for w in windows.values()):
                                 if latest is None or when >= latest['timestamp']:
                                     latest = {'timestamp': when, 'limits': limits}
-                        info = payload.get('info') or {}
+                                if tail_only:
+                                    break
+                        if tail_only:
+                            continue
+                        info = payload.get('info')
+                        if not isinstance(info, dict):
+                            continue
                         cumulative = info.get('total_token_usage')
                         if not isinstance(cumulative, dict) or not number(cumulative.get('total_tokens')):
+                            continue
+                        if not all(number(cumulative.get(k, 0)) and cumulative.get(k, 0) >= 0 for k in keys):
                             continue
                         if previous is not None and cumulative['total_tokens'] == previous['total_tokens']:
                             continue  # Rate-limit-only events repeat the same token counters.
@@ -102,7 +111,7 @@ def collect(home, now, tail_only=False):
                             delta = info.get('last_token_usage') or {}
                         previous = cumulative
                         event_day = dt.datetime.fromtimestamp(when).date()
-                        if event_day in daily:
+                        if event_day in daily and isinstance(delta, dict):
                             for key in keys:
                                 value = delta.get(key, 0)
                                 if number(value) and value > 0:
@@ -127,7 +136,7 @@ def collect_usage(home, local_only=False, on_quota=None, include_tokens=True):
         'history': [], 'skipped_files': 0, 'refreshed_at': now}
     data['scanned_at'] = now
     data['quota_source'] = 'log'
-    data['tokens_source'] = '本机统计'
+    data['tokens_source'] = '本机统计' if include_tokens else None
     data['query_enabled'] = not local_only
     account = False
     if not local_only:
@@ -228,6 +237,12 @@ def quota_windows(limits):
     for slot, window in slots.items():
         if not isinstance(window, dict):
             continue
+        reset = window.get('resets_at')
+        if number(reset):
+            try:
+                dt.datetime.fromtimestamp(reset)
+            except (OverflowError, OSError, ValueError):
+                window = {**window, 'resets_at': None}
         duration = window.get('window_minutes')
         key = {300: 'primary', 10080: 'secondary'}.get(duration) if number(duration) else None
         # Older logs may omit all duration metadata. Mixed/unknown durations are ambiguous.
@@ -292,7 +307,7 @@ def ui_model(data, settings=None):
         'low_quota': [],
         'tokens': None,
         'history': [],
-        'tokens_source': data.get('tokens_source', '本机统计'),
+        'tokens_source': data.get('tokens_source', '本机统计') if settings['show_tokens'] else None,
         'tokens_label': None,
         'tokens_note': data.get('tokens_note'),
         'details': [],
@@ -426,7 +441,7 @@ def summary(data, settings=None):
     return '\n'.join(lines)
 
 
-def opencode_model(settings):
+def opencode_model(settings, on_quota=None):
     import opencode_usage
     try:
         result = opencode_usage.query(
@@ -437,7 +452,8 @@ def opencode_model(settings):
             show_weekly=settings['opencode_show_weekly'],
             show_monthly=settings['opencode_show_monthly'],
             show_stats=settings['opencode_show_stats'],
-            show_cost=settings['opencode_show_cost'])
+            show_cost=settings['opencode_show_cost'] or on_quota is not None,
+            on_quota=on_quota)
     except opencode_usage.OpenCodeError as error:
         result = opencode_usage.empty(str(error))
     result['metrics'] = metrics.readings('opencode', result, settings)
@@ -465,6 +481,7 @@ def main():
     parser.add_argument('--ui-json', action='store_true')
     parser.add_argument('--ui-stream', action='store_true', help='先输出额度，再输出含用量的完整结果（JSON Lines）')
     parser.add_argument('--opencode-json', action='store_true')
+    parser.add_argument('--opencode-stream', action='store_true')
     parser.add_argument('--antigravity-json', action='store_true')
     parser.add_argument('--metrics', action='store_true', help='输出菜单栏指标及当前读数')
     parser.add_argument('--catalog', action='store_true', help='配合 --metrics 只读取指标定义')
@@ -483,8 +500,13 @@ def main():
     if args.metrics and args.catalog:
         print(json.dumps(metrics.catalog(preferences.read()), ensure_ascii=False))
         return
-    if args.opencode_json:
-        print(json.dumps(opencode_model(preferences.read()), ensure_ascii=False))
+    if args.opencode_json or args.opencode_stream:
+        settings = preferences.read()
+        def emit_limits(model):
+            model['metrics'] = metrics.readings('opencode', model, settings)
+            print(json.dumps(model, ensure_ascii=False), flush=True)
+        result = opencode_model(settings, on_quota=emit_limits if args.opencode_stream else None)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
         return
     if args.antigravity_json:
         print(json.dumps(antigravity_model(preferences.read()), ensure_ascii=False))

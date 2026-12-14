@@ -43,6 +43,7 @@ struct Preferences: Codable, Equatable {
     var opencode_cli = ""
     var menu_bar_items: [MetricID] = [.init(provider: "codex", meter: "auto")]
 
+    var needsOpenCode: Bool { show_opencode || menu_bar_items.contains { $0.provider == "opencode" } }
     var needsDeepSeek: Bool { show_deepseek || menu_bar_items.contains { $0.provider == "deepseek" } }
     var needsAntigravity: Bool { show_antigravity || menu_bar_items.contains { $0.provider == "antigravity" } }
 
@@ -71,10 +72,8 @@ struct Preferences: Codable, Equatable {
                 || (show_tokens && !old.show_tokens)
         case "opencode":
             return (show_opencode && !old.show_opencode) || (selected.contains(provider) && !oldSelected.contains(provider))
-                || opencode_cli != old.opencode_cli || opencode_days != old.opencode_days
-                || show_tokens != old.show_tokens || opencode_show_cost != old.opencode_show_cost
-                || opencode_show_go != old.opencode_show_go || opencode_show_rolling != old.opencode_show_rolling
-                || opencode_show_weekly != old.opencode_show_weekly || opencode_show_monthly != old.opencode_show_monthly
+                || opencode_cli != old.opencode_cli
+                || (show_tokens && (!old.show_tokens || opencode_days != old.opencode_days))
         case "claude":
             return (show_claude && !old.show_claude) || (selected.contains(provider) && !oldSelected.contains(provider))
         case "antigravity":
@@ -99,7 +98,8 @@ struct Preferences: Codable, Equatable {
     }
 }
 
-func pythonOutput(script: URL, arguments: [String], input: Data? = nil) throws -> Data {
+func pythonOutput(script: URL, arguments: [String], input: Data? = nil,
+                  timeout: TimeInterval = 45, onLine: ((Data) -> Void)? = nil) throws -> Data {
     let process = Process(), output = Pipe()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
     process.arguments = [script.path] + arguments
@@ -108,11 +108,34 @@ func pythonOutput(script: URL, arguments: [String], input: Data? = nil) throws -
     let stdin = input.map { _ in Pipe() }
     process.standardInput = stdin
     try process.run()
+    let deadline = DispatchWorkItem { [weak process] in
+        if let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
+    defer { deadline.cancel() }
     if let input, let stdin {
         defer { try? stdin.fileHandleForWriting.close() }
         try stdin.fileHandleForWriting.write(contentsOf: input)
     }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
+    var data = Data()
+    if let onLine {
+        var buffer = Data()
+        while true {
+            let chunk = output.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            while let newline = buffer.firstIndex(of: 10) {
+                if newline != buffer.startIndex {
+                    data = Data(buffer[..<newline])
+                    onLine(data)
+                }
+                buffer.removeSubrange(...newline)
+            }
+        }
+        if !buffer.isEmpty { data = buffer }
+    } else {
+        data = output.fileHandleForReading.readDataToEndOfFile()
+    }
     process.waitUntilExit()
     guard process.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
     return data
@@ -126,7 +149,7 @@ struct SettingsPayload {
         .appendingPathComponent("Library/Application Support/CodexUsage/codex_usage.py")
 
     static func load(script: URL = script, defaults: Bool = false) throws -> Self {
-        let data = try pythonOutput(script: script, arguments: ["--get-settings", "--catalog"] + (defaults ? ["--defaults"] : []))
+        let data = try pythonOutput(script: script, arguments: ["--get-settings", "--catalog"] + (defaults ? ["--defaults"] : []), timeout: 10)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let settingsObject = object["settings"], let metricObjects = object["metrics"]
         else { throw CocoaError(.fileReadCorruptFile) }

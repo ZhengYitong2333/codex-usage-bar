@@ -52,7 +52,8 @@ struct HoverTests {
         var payload = try SettingsPayload.load(script: root.appendingPathComponent("codex_usage.py"), defaults: true)
         payload.settings.show_opencode = true
         payload.settings.show_deepseek = true
-        let settings = AppSettings(file: root.appendingPathComponent(".build/unused-settings-stamp"), load: { payload })
+        payload.settings.show_claude = true
+        let settings = AppSettings(file: root.appendingPathComponent(".build/unused-settings-stamp"), initial: payload)
         let store = UsageStore(settings: settings)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -60,6 +61,8 @@ struct HoverTests {
         let modelFixture = try decoder.decode(OpenCodeModel.self, from: modelData)
         assert(modelFixture.stats?.models?.map(\.share) == [65, 30, 5])
         assert(modelFixture.stats?.models?.first?.provider == "example")
+        let names = modelFixture.stats!.models!.prefix(2).map { ModelBreakdown.shortName($0.id) }
+        assert(names[0] != names[1] && names[0].hasSuffix("alpha") && names[1].hasSuffix("beta"))
         // Older installed helpers omit models; upgrading the app must still decode them.
         var legacy = try JSONSerialization.jsonObject(with: modelData) as! [String: Any]
         var legacyStats = legacy["stats"] as! [String: Any]
@@ -104,6 +107,25 @@ struct HoverTests {
         assert(fixture.detailWindows.count == 2)
 
         store.opencode = Preview.sampleOpenCode
+        var clean = store.model!
+        clean.error = nil
+        clean.history = days
+        let sample = UsageStore(settings: AppSettings(file: root.appendingPathComponent(".build/unused"), initial: payload))
+        sample.model = clean
+        sample.opencode = Preview.sampleOpenCode
+        sample.claude = ClaudeReport(connected: true, windows: [
+            .init(key: "five_hour", used: 13, reset: Date().timeIntervalSince1970 + 3600),
+            .init(key: "seven_day", used: 34, reset: Date().timeIntervalSince1970 + 7200)
+        ], updated: Date().timeIntervalSince1970, error: nil)
+        let normal = NSHostingView(rootView: PopoverView(store: sample, openID: UUID(), animateBar: false))
+        let normalWindow = window(normal, size: NSSize(width: 320, height: 720))
+        sample.antigravity = try decoder.decode(AntigravityModel.self, from: Data("""
+        {"available":true,"groups":[],"verification_required":true,"auth_required":false}
+        """.utf8))
+        assert(sample.antigravity?.verificationRequired == true)
+        let verification = NSHostingView(rootView: AntigravityCard(store: sample).frame(width: 288).padding(16)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        let verificationWindow = window(verification, size: verification.fittingSize)
         let popoverView = NSHostingView(rootView: PopoverView(store: store, openID: UUID(), animateBar: false))
         let popoverWindow = window(popoverView, size: NSSize(width: 320, height: 720))
 
@@ -117,6 +139,19 @@ struct HoverTests {
                 popoverView.cacheDisplay(in: popoverView.bounds, to: bitmap)
                 try? bitmap.representation(using: .png, properties: [:])?.write(to: root.appendingPathComponent(".build/popover-scroll.png"))
             }
+            normal.layoutSubtreeIfNeeded()
+            if let rep = normal.bitmapImageRepForCachingDisplay(in: normal.bounds) {
+                normal.cacheDisplay(in: normal.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: root.appendingPathComponent(".build/popover-normal.png"))
+            }
+            normalWindow.orderOut(nil)
+            verification.layoutSubtreeIfNeeded()
+            assert(verification.fittingSize.width == 320 && verification.fittingSize.height < 140)
+            if let rep = verification.bitmapImageRepForCachingDisplay(in: verification.bounds) {
+                verification.cacheDisplay(in: verification.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: root.appendingPathComponent(".build/agy-verify.png"))
+            }
+            verificationWindow.orderOut(nil)
             row.layoutSubtreeIfNeeded()
             chart.layoutSubtreeIfNeeded()
             assert(chart.fittingSize.height <= UsageChartPanel.size.height)

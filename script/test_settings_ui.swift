@@ -55,6 +55,11 @@ import SwiftUI
                 try await Task.sleep(nanoseconds: 40_000_000)
             }, notify: {})
             store.selectedTab = page
+            if name == "menu-small" || name == "menu-dark" {
+                store.draft.label_size = 10
+                store.draft.value_size = 15
+                store.draft.value_offset = 2
+            }
             let view = NSHostingView(rootView: SettingsView(store: store, preview: true).environment(\.colorScheme, scheme))
             view.frame = NSRect(origin: .zero, size: size)
             let window = NSWindow(contentRect: view.frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -67,6 +72,11 @@ import SwiftUI
                 view.layoutSubtreeIfNeeded()
                 assert(view.bounds.width == size.width && view.bounds.height == size.height)
                 assert(window.title.contains(page == "appearance" ? "菜单栏" : page == "general" ? "通用" : page == "about" ? "关于" : page), name)
+                if name.hasPrefix("menu"), let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(
+                        to: root.appendingPathComponent(".build/\(name).png"))
+                }
                 // Closing must flush the debounce before the window disappears.
                 store.draft.label_size = 9
                 window.performClose(nil)

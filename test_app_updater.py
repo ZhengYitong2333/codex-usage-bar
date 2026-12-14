@@ -133,7 +133,9 @@ class AppUpdaterTests(unittest.TestCase):
             # Mismatched SHA-256 aborts before installation.
             def fake_download(url, dest, **kwargs):
                 dest.write_bytes(good_zip.read_bytes())
-                return dest.stat().st_size
+                size = dest.stat().st_size
+                kwargs['on_progress'](size, size, 1.0)
+                return size
 
             with patch.object(app_updater, '_download_file', side_effect=fake_download), \
                  patch.object(app_updater, '_fetch_text', return_value='0' * 64 + '  release.zip\n'):
@@ -170,7 +172,55 @@ class AppUpdaterTests(unittest.TestCase):
             self.assertEqual(saved['display'], 'used')
             self.assertEqual(saved['skipped_version'], '')
             stages = [e['stage'] for e in events]
-            self.assertEqual(stages, ['downloading', 'verifying', 'extracting', 'installing', 'done'])
+            self.assertEqual(events[1]['progress'], 1.0)
+            self.assertEqual(stages, ['downloading', 'downloading', 'verifying', 'extracting', 'installing', 'done'])
+
+    def test_checksum_is_required_before_installing(self):
+        url = 'https://github.com/example/releases/download/v2.2.0/macos.zip'
+        release = {'tag_name': 'v2.2.0', 'assets': [{'name': 'macos.zip', 'browser_download_url': url}]}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app_updater, 'fetch_latest_release', return_value=release):
+            result = app_updater.check_update(current='2.1.1', config_path=Path(folder) / 'settings.json')
+            self.assertFalse(result['can_auto_install'])
+        with patch.object(app_updater, '_download_file') as download:
+            with self.assertRaisesRegex(app_updater.UpdateError, 'SHA-256'):
+                app_updater.install_update(asset_url=url)
+            download.assert_not_called()
+            with patch.object(app_updater, '_fetch_text', return_value='invalid'):
+                with self.assertRaisesRegex(app_updater.UpdateError, '格式无效'):
+                    app_updater.install_update(asset_url=url, sha256_url=url + '.sha256')
+
+    @unittest.skipUnless(sys.platform == 'darwin', '安装解压依赖 macOS 的 /usr/bin/ditto')
+    def test_rollback_restores_both_apps_scripts_version_and_user_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            apps, support = root / 'apps', root / 'support'
+            support.mkdir()
+            for name, binary in app_updater.APP_BUNDLES:
+                path = apps / name / binary
+                path.parent.mkdir(parents=True)
+                path.write_text('old binary')
+            for name in ('VERSION', 'settings.json', 'deepseek.key', 'codex_usage.py'):
+                (support / name).write_text('old ' + name)
+            archive = root / 'update.zip'
+            build_sample_zip(archive)
+            rename = Path.rename
+            for target in (support / 'metrics.py', apps / 'Codex Usage Settings.app', support / 'VERSION'):
+                def fail_commit(source, dest):
+                    if dest == target.resolve() and source.name == dest.name:
+                        raise OSError('fixture')
+                    return rename(source, dest)
+                with self.subTest(target=target), patch.object(Path, 'rename', fail_commit):
+                    with self.assertRaisesRegex(app_updater.UpdateError, '已保留原版本'):
+                        app_updater.install_from_archive(archive, app_dir=apps, support_dir=support)
+                    for name, binary in app_updater.APP_BUNDLES:
+                        self.assertEqual((apps / name / binary).read_text(), 'old binary')
+                    for name in ('VERSION', 'settings.json', 'deepseek.key', 'codex_usage.py'):
+                        self.assertEqual((support / name).read_text(), 'old ' + name)
+                    self.assertFalse((support / 'opencode_usage.py').exists())
+            with patch.object(app_updater, 'RUNTIME_SCRIPTS', ('codex_usage.py', 'missing.py')):
+                with self.assertRaisesRegex(app_updater.UpdateError, '缺少运行脚本'):
+                    app_updater.install_from_archive(archive, app_dir=apps, support_dir=support)
+            self.assertEqual((support / 'VERSION').read_text(), 'old VERSION')
 
     def test_update_settings_validation(self):
         validated = settings.validate({'auto_check_updates': False, 'skipped_version': '2.2.0'})

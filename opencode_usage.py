@@ -18,6 +18,7 @@ import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import codex_routes
 import metrics
@@ -622,15 +623,7 @@ def collect_stats(cli, now, days, timeout):
         return stats, [], str(error)
 
 
-def query(days=7, display='remaining', timeout=45, cli=None,
-          show_go=True, show_rolling=True, show_weekly=True, show_monthly=True,
-          show_stats=True, show_cost=True):
-    if cli:
-        cli = str(Path(cli).expanduser())
-        if not (os.path.isfile(cli) and os.access(cli, os.X_OK)):
-            raise OpenCodeError('OpenCode CLI 路径无效')
-    now = time.time()
-    stats, history, stats_error = collect_stats(cli, now, days, timeout) if show_stats else ({}, [], None)
+def collect_limits(cli):
     limits = None
     limits_status = 'unavailable'
     error = None
@@ -648,26 +641,63 @@ def query(days=7, display='remaining', timeout=45, cli=None,
             limits, limits_status = console, console_status
             error = None
         elif console_status == 'no_credentials':
-            if not cli and not stats and limits_status == 'unavailable' and error is None:
+            if error is not None:
+                limits_status = 'unavailable'
+            elif not cli and limits_status == 'unavailable':
                 try:
                     find_opencode()
+                    limits_status = 'signed_out'
                 except OpenCodeError as exc:
-                    return empty(str(exc))
-            limits_status = 'signed_out'
+                    limits_status = 'missing_cli'
+                    error = str(exc)
+            else:
+                limits_status = 'signed_out'
         else:
             limits_status = console_status
-    result = normalize(stats, limits, days, display, now, show_go=show_go,
-                       show_rolling=show_rolling, show_weekly=show_weekly,
-                       show_monthly=show_monthly, show_stats=show_stats,
-                       show_cost=show_cost)
-    result['limits_status'] = limits_status
-    result['error'] = error
+            if console_status == 'signed_out':
+                error = None
+    return limits, limits_status, error
+
+
+def query(days=7, display='remaining', timeout=45, cli=None,
+          show_go=True, show_rolling=True, show_weekly=True, show_monthly=True,
+          show_stats=True, show_cost=True, on_quota=None):
+    if cli:
+        cli = str(Path(cli).expanduser())
+        if not (os.path.isfile(cli) and os.access(cli, os.X_OK)):
+            raise OpenCodeError('OpenCode CLI 路径无效')
+    now = time.time()
+
+    def snapshot(stats, include_stats):
+        result = normalize(stats, limits, days, display, now, show_go=show_go,
+                           show_rolling=show_rolling, show_weekly=show_weekly,
+                           show_monthly=show_monthly, show_stats=include_stats, show_cost=show_cost)
+        result['limits_status'] = limits_status
+        result['error'] = error
+        result['queried_at'] = now
+        result['updated'] = quota_time
+        return result
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(collect_stats, cli, now, days, timeout) if show_stats else None
+        limits, limits_status, error = collect_limits(cli)
+        quota_time = time.time()
+        if pending is None:
+            return empty(error) if limits_status == 'missing_cli' else snapshot({}, False)
+        if on_quota and limits_status == 'ok':
+            on_quota(snapshot({}, False))
+        stats, history, stats_error = pending.result()
+    if limits_status == 'missing_cli':
+        if not stats:
+            return empty(error)
+        limits_status, error = 'signed_out', None
+    result = snapshot(stats, True)
     if result['stats'] is not None:
+        result['stats']['updated'] = time.time()
         result['stats']['history'] = history
         result['stats']['today_text'] = history[-1]['text'] if history else None
         if stats_error:
             result['stats']['error'] = stats_error
-    result['queried_at'] = now
     return result
 
 

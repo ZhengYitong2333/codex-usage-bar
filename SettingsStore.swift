@@ -33,7 +33,7 @@ enum SettingsSource: String, CaseIterable {
     @Published var catalog: [MenuBarMetric] = []
     @Published var draft = Preferences() {
         didSet {
-            guard settingsLoaded else { return }
+            guard settingsLoaded, !syncingSkip else { return }
             var normalized = draft
             normalized.syncSharedSettings()
             if draft != normalized { draft = normalized }
@@ -57,6 +57,7 @@ enum SettingsSource: String, CaseIterable {
     private let delay: UInt64
     private let persist: @Sendable (Data) async throws -> Void
     private let notify: () -> Void
+    private var syncingSkip = false
     private var debounce: Task<Void, Never>?
     private var saving: Task<Void, Never>?
 
@@ -76,18 +77,32 @@ enum SettingsSource: String, CaseIterable {
         }
         selectedTab = CommandLine.arguments.contains("--appearance") ? "appearance"
             : rememberSelection ? UserDefaults.standard.string(forKey: "settingsPage") ?? "general" : "general"
-        do {
-            let initial = try payload ?? SettingsPayload.load()
-            draft = initial.settings
-            draft.syncSharedSettings()
-            catalog = initial.metrics
-            saved = draft
-            settingsLoaded = true
-            selectVisiblePage()
-        } catch {
-            message = "无法读取设置，请检查本机安装后重新打开。"
-            failed = true
+        if let payload { applyInitial(payload) }
+        else { loadInitial() }
+    }
+
+    func loadInitial() {
+        guard !settingsLoaded else { return }
+        failed = false
+        message = ""
+        Task {
+            let initial = await Task.detached { try? SettingsPayload.load() }.value
+            guard let initial else {
+                message = "无法读取设置，请检查本机安装。"
+                failed = true
+                return
+            }
+            applyInitial(initial)
         }
+    }
+
+    private func applyInitial(_ initial: SettingsPayload) {
+        draft = initial.settings
+        draft.syncSharedSettings()
+        catalog = initial.metrics
+        saved = draft
+        selectVisiblePage()
+        settingsLoaded = true
     }
 
     var sources: [SettingsSource] {
@@ -142,10 +157,8 @@ enum SettingsSource: String, CaseIterable {
         draft.menu_bar_items = items
     }
     func restoreDefaults(appearance: Bool) {
-        do {
-            let defaults = try SettingsPayload.load(defaults: true).settings
-            applyDefaults(defaults, appearance: appearance)
-        } catch { failed = true; message = "无法读取默认设置，请重试。" }
+        // Swift and Python defaults are checked for parity by test_settings.
+        applyDefaults(Preferences(), appearance: appearance)
     }
     func applyDefaults(_ defaults: Preferences, appearance: Bool) {
         var next = draft
@@ -157,7 +170,6 @@ enum SettingsSource: String, CaseIterable {
             next.show_tokens = defaults.show_tokens; next.show_countdown = defaults.show_countdown
             next.stale_minutes = defaults.stale_minutes; next.low_quota_warning = defaults.low_quota_warning
             next.low_quota_threshold = defaults.low_quota_threshold
-            next.auto_check_updates = defaults.auto_check_updates
         }
         draft = next
     }
@@ -176,6 +188,14 @@ enum SettingsSource: String, CaseIterable {
         availabilityKnown = true
         // Availability is informational; opening a page must never rewrite a preference.
     }
+    func applyExternalSkip(_ version: String) {
+        guard settingsLoaded, draft.skipped_version == saved.skipped_version else { return }
+        syncingSkip = true
+        saved.skipped_version = version
+        draft.skipped_version = version
+        syncingSkip = false
+    }
+
     func refresh() {
         DistributedNotificationCenter.default().post(name: Notification.Name("local.codexusage.settingsChanged"),
                                                      object: nil, userInfo: ["refresh": true])
@@ -193,6 +213,7 @@ enum SettingsSource: String, CaseIterable {
         debounce?.cancel()
         guard settingsLoaded, !busy, hasEdits else { return }
         let proposed = draft
+        let writesSkip = proposed.skipped_version != saved.skipped_version
         guard let changes = try? proposed.changes(from: saved) else {
             failed = true; message = "无法保存设置，请重试。"; return
         }
@@ -201,7 +222,9 @@ enum SettingsSource: String, CaseIterable {
         saving = Task {
             do {
                 try await persist(changes)
-                saved = proposed
+                var committed = proposed
+                if !writesSkip { committed.skipped_version = saved.skipped_version }
+                saved = committed
                 busy = false
                 notify()
                 message = ""

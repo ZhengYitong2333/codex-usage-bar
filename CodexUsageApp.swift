@@ -180,6 +180,7 @@ struct OpenCodeModel: Codable, Equatable {
         var activity: [Activity]
         var models: [ModelUsage]?
         var todayText: String?
+        var updated: Double?
         var history: [UIModel.Day]?
         var error: String?
     }
@@ -202,6 +203,18 @@ struct OpenCodeModel: Codable, Equatable {
 
     mutating func applyPreferences(_ prefs: Preferences) {
         display = prefs.display
+        showGo = prefs.opencode_show_go
+        if let all = menuBarMeters {
+            goMeters = all.filter { meter in
+                guard prefs.opencode_show_go else { return false }
+                switch meter.key {
+                case "rolling": return prefs.opencode_show_rolling
+                case "weekly": return prefs.opencode_show_weekly
+                case "monthly": return prefs.opencode_show_monthly
+                default: return true
+                }
+            }
+        }
         if var meters = goMeters {
             for index in meters.indices {
                 meters[index].amount = prefs.display == "used" ? meters[index].used : meters[index].remaining
@@ -301,7 +314,12 @@ final class AppSettings: ObservableObject {
     var menuBarItems: [MetricID] { preferences.menu_bar_items }
     var opencodeCLIPath: String { preferences.opencode_cli }
     var staleMinutes: Int { preferences.stale_minutes }
-    private let load: () throws -> SettingsPayload
+    private let load: @Sendable () throws -> SettingsPayload
+    private(set) var ready = false
+    private(set) var loading = false
+    private(set) var loadFailed = false
+    private var retryAfter = Date.distantPast
+    var onLoadFailure: (() -> Void)?
 
     private let file: URL
     private var stamp = FileStamp.none
@@ -311,16 +329,22 @@ final class AppSettings: ObservableObject {
 
     init(file: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/CodexUsage/settings.json"),
-         load: @escaping () throws -> SettingsPayload = { try SettingsPayload.load() }) {
+         initial: SettingsPayload? = nil, load: @escaping @Sendable () throws -> SettingsPayload = { try SettingsPayload.load() }) {
         self.file = file
         self.load = load
-        stamp = fileStamp()
-        reload()
+        if let initial {
+            stamp = fileStamp()
+            preferences = initial.settings
+            catalog = initial.metrics
+            ready = true
+        } else {
+            reloadIfChanged()
+        }
         // The settings window also posts a distributed notification, but that
         // can be missed (a suspended app, a different launchd session). Polling
         // the file is cheap and always correct.
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.reloadIfChanged() }
+            Task { @MainActor in self?.reloadIfChanged(poll: true) }
         }
         timer.tolerance = 0.4
         RunLoop.main.add(timer, forMode: .common)
@@ -336,22 +360,32 @@ final class AppSettings: ObservableObject {
         return FileStamp(modified: modified, size: size)
     }
 
-    @discardableResult
-    func reloadIfChanged() -> Bool {
+    func reloadIfChanged(poll: Bool = false) {
+        if poll && Date() < retryAfter { return }
         let current = fileStamp()
-        guard current != stamp else { return false }
-        guard reload() else { return false }
-        stamp = current
-        onChange?()
-        return true
-    }
-
-    @discardableResult
-    private func reload() -> Bool {
-        guard let payload = try? load() else { return false }
-        preferences = payload.settings
-        catalog = payload.metrics
-        return true
+        guard !loading, !ready || current != stamp else { return }
+        loading = true
+        let loader = load
+        Task {
+            let payload = await Task.detached(priority: .utility) { try? loader() }.value
+            loading = false
+            guard current == fileStamp() else {
+                reloadIfChanged()
+                return
+            }
+            guard let payload else {
+                loadFailed = true
+                retryAfter = Date().addingTimeInterval(30)
+                onLoadFailure?()
+                return
+            }
+            preferences = payload.settings
+            catalog = payload.metrics
+            stamp = current
+            ready = true
+            loadFailed = false
+            onChange?()
+        }
     }
 
 }
@@ -378,16 +412,20 @@ final class UsageStore: ObservableObject {
     let updater: UpdateManager
     private let script: URL
     let settings: AppSettings
-    private var appliedPreferences: Preferences
+    private var appliedPreferences: Preferences?
 
     init(settings: AppSettings? = nil, script: URL = SettingsPayload.script) {
         self.script = script
         self.updater = UpdateManager(settingsScript: script)
         self.settings = settings ?? AppSettings()
-        self.appliedPreferences = self.settings.preferences
+        if self.settings.ready {
+            self.appliedPreferences = self.settings.preferences
+            self.updater.syncSkippedVersion(self.settings.preferences.skipped_version)
+        }
         // The settings window writes the file; a missed notification still
         // reaches the menu bar through this.
         self.settings.onChange = { [weak self] in self?.settingsChanged() }
+        self.settings.onLoadFailure = { [weak self] in self?.objectWillChange.send() }
         deepseek.onChange = { [weak self] in
             guard let self else { return }
             self.onModel?(self.model)
@@ -399,7 +437,12 @@ final class UsageStore: ObservableObject {
         let previous = appliedPreferences
         appliedPreferences = current
         model?.applyPreferences(current)
-        opencode?.applyPreferences(current)
+        if previous?.opencode_cli != current.opencode_cli || !current.needsOpenCode {
+            opencode = nil
+            opencodeMessage = nil
+        } else {
+            opencode?.applyPreferences(current)
+        }
         antigravity?.applyPreferences(current)
         if !current.needsAntigravity {
             antigravity = nil
@@ -407,6 +450,7 @@ final class UsageStore: ObservableObject {
         }
         updater.syncSkippedVersion(current.skipped_version)
         objectWillChange.send()
+        guard let previous else { refresh(); return }
         onModel?(model)
         if current.needsQuery(comparedTo: previous, provider: "codex") { refreshCodex() }
         if current.needsQuery(comparedTo: previous, provider: "opencode") { refreshOpenCode() }
@@ -416,6 +460,8 @@ final class UsageStore: ObservableObject {
     }
 
     func refresh() {
+        if settings.loadFailed || !settings.ready { settings.reloadIfChanged() }
+        guard settings.ready else { return }
         onModel?(model)
         refreshCodex()
         refreshOpenCode()
@@ -461,7 +507,8 @@ final class UsageStore: ObservableObject {
         refreshing = true
         let script = self.script
         DispatchQueue.global(qos: .utility).async {
-            let (model, error) = Self.loadCodex(script: script) { partial in
+            let model = Self.loadStream(UIModel.self, script: script, argument: "--ui-stream") { partial in
+                guard partial.headline != nil, partial.error == nil else { return }
                 DispatchQueue.main.async {
                     guard !self.settings.preferences.needsQuery(comparedTo: preferences, provider: "codex") else { return }
                     var updated = partial
@@ -492,7 +539,7 @@ final class UsageStore: ObservableObject {
                     self.message = nil
                     self.onModel?(model)
                 } else {
-                    self.message = error
+                    self.message = "额度查询失败，请稍后重试"
                     self.onModel?(self.model)
                 }
             }
@@ -500,51 +547,49 @@ final class UsageStore: ObservableObject {
     }
 
     private func refreshOpenCode() {
-        guard !opencodeRefreshing, settings.showOpenCode || settings.menuBarItems.contains(where: { $0.provider == "opencode" }) else { return }
+        guard !opencodeRefreshing, settings.preferences.needsOpenCode else { return }
         let preferences = settings.preferences
         opencodeRefreshing = true
         let script = self.script
         DispatchQueue.global(qos: .utility).async {
-            let (model, error) = Self.loadOpenCode(script: script)
+            let result = Self.loadStream(OpenCodeModel.self, script: script, argument: "--opencode-stream") { partial in
+                guard partial.limitsStatus == "ok", partial.available, partial.error == nil, partial.stats == nil, preferences.show_tokens else { return }
+                DispatchQueue.main.async {
+                    let current = self.settings.preferences
+                    guard current.needsOpenCode, !current.needsQuery(comparedTo: preferences, provider: "opencode") else { return }
+                    var updated = partial
+                    if let previous = self.opencode, previous.days == updated.days {
+                        updated.stats = previous.stats
+                        updated.stats?.updated = previous.stats?.updated ?? previous.updated
+                    }
+                    updated.applyPreferences(current)
+                    self.openCodeQuotaRevision += 1
+                    self.opencode = updated
+                    self.opencodeMessage = nil
+                    self.onModel?(self.model)
+                }
+            }
             DispatchQueue.main.async {
                 self.opencodeRefreshing = false
-                guard !self.settings.preferences.needsQuery(comparedTo: preferences, provider: "opencode") else {
+                let current = self.settings.preferences
+                guard current.needsOpenCode else { return }
+                guard !current.needsQuery(comparedTo: preferences, provider: "opencode") else {
                     self.refreshOpenCode()
                     return
                 }
-                if var model {
-                    model.applyPreferences(self.settings.preferences)
-                    if model.available && model.error == nil { self.openCodeQuotaRevision += 1 }
+                if var model = result {
+                    model.applyPreferences(current)
+                    if model.available && model.error == nil && (model.updated == nil || model.updated != self.opencode?.updated) {
+                        self.openCodeQuotaRevision += 1
+                    }
                     self.opencode = model
                     self.opencodeMessage = nil
                 } else {
-                    self.opencodeMessage = error
+                    self.opencodeMessage = "OpenCode 查询失败，请稍后刷新"
                 }
                 self.onModel?(self.model)
             }
         }
-    }
-
-    private nonisolated static func loadOpenCode(script: URL) -> (OpenCodeModel?, String?) {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [script.path, "--opencode-json"]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return (nil, "无法启动 OpenCode 查询")
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        if let model = try? decoder.decode(OpenCodeModel.self, from: data) {
-            return (model, nil)
-        }
-        return (nil, "OpenCode 查询失败")
     }
 
     private func refreshAntigravity() {
@@ -558,7 +603,7 @@ final class UsageStore: ObservableObject {
         antigravityRefreshing = true
         let script = self.script
         DispatchQueue.global(qos: .utility).async {
-            let (model, error) = Self.loadAntigravity(script: script)
+            let model = Self.loadStream(AntigravityModel.self, script: script, argument: "--antigravity-json")
             DispatchQueue.main.async {
                 self.antigravityRefreshing = false
                 guard self.settings.preferences.needsAntigravity else {
@@ -578,73 +623,29 @@ final class UsageStore: ObservableObject {
                     self.antigravity = model
                     self.antigravityMessage = nil
                 } else {
-                    self.antigravityMessage = error
+                    self.antigravityMessage = "Antigravity 查询失败"
                 }
                 self.onModel?(self.model)
             }
         }
     }
 
-    private nonisolated static func loadAntigravity(script: URL) -> (AntigravityModel?, String?) {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [script.path, "--antigravity-json"]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return (nil, "无法启动 Antigravity 查询")
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+    private nonisolated static func loadStream<Model: Decodable>(
+        _ type: Model.Type, script: URL, argument: String, onQuota: ((Model) -> Void)? = nil
+    ) -> Model? {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        if let model = try? decoder.decode(AntigravityModel.self, from: data) {
-            return (model, nil)
-        }
-        return (nil, "Antigravity 查询失败")
-    }
-
-    private nonisolated static func loadCodex(script: URL, onQuota: @escaping (UIModel) -> Void) -> (UIModel?, String?) {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [script.path, "--ui-stream"]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
+        var first = true
         do {
-            try process.run()
-        } catch {
-            return (nil, "无法启动额度查询")
-        }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        var buffer = Data()
-        var latest: UIModel?
-        var publishedQuota = false
-        while true {
-            let chunk = pipe.fileHandleForReading.availableData
-            if chunk.isEmpty { break }
-            buffer.append(chunk)
-            while let newline = buffer.firstIndex(of: 10) {
-                let line = Data(buffer[..<newline])
-                buffer.removeSubrange(...newline)
-                if let model = try? decoder.decode(UIModel.self, from: line) {
-                    latest = model
-                    if !publishedQuota && model.headline != nil && model.error == nil {
-                        onQuota(model)
-                        publishedQuota = true
-                    }
+            // The final line is authoritative. A broken final record must surface as a failure.
+            let data = try pythonOutput(script: script, arguments: [argument], timeout: 120) { line in
+                if first, let onQuota, let model = try? decoder.decode(type, from: line) {
+                    first = false
+                    onQuota(model)
                 }
             }
-        }
-        // Accept a complete final record even if the producer omits its trailing newline.
-        if !buffer.isEmpty, let model = try? decoder.decode(UIModel.self, from: buffer) { latest = model }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return (nil, "额度查询失败，请稍后重试") }
-        return latest.map { ($0, nil) } ?? (nil, "无法解析额度数据")
+            return try decoder.decode(type, from: data)
+        } catch { return nil }
     }
 
 }
@@ -679,8 +680,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let popover = NSPopover()
     private let store = UsageStore()
     private(set) var refreshTimer: Timer?
-    private var updateTimer: Timer?
     private var settingsObserver: NSObjectProtocol?
+    private var pendingUpdateCheck = false
     private var activePopoverID: UUID?
     private var chartPanel: NSPanel?
     private var chartPanelState = ChartPanelState()
@@ -715,12 +716,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let refreshRequested = notification.userInfo?["refresh"] as? Bool == true
             Task { @MainActor in
                 guard let self else { return }
-                let changed = self.store.settings.reloadIfChanged()
-                if refreshRequested && !changed { self.store.refresh() }
+                self.store.settings.reloadIfChanged()
+                if refreshRequested { self.store.refresh() }
             }
         }
-        store.refresh()
-        scheduleUpdateChecks()
+        if store.settings.ready { store.refresh() }
         if CommandLine.arguments.contains("--show-popover") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.togglePopover() }
         }
@@ -736,27 +736,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
-        updateTimer?.invalidate()
         if let settingsObserver {
             DistributedNotificationCenter.default().removeObserver(settingsObserver)
         }
     }
 
-    private func scheduleUpdateChecks() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self, self.store.settings.preferences.auto_check_updates else { return }
-            self.store.updater.checkForUpdates(manual: false, showHUD: false)
-        }
-        updateTimer?.invalidate()
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.store.settings.preferences.auto_check_updates else { return }
-                self.store.updater.checkForUpdates(manual: false, showHUD: false)
-            }
-        }
-    }
-
     private func apply(_ model: UIModel?) {
+        if pendingUpdateCheck && store.settings.ready {
+            pendingUpdateCheck = false
+            if store.settings.preferences.auto_check_updates { store.updater.checkForUpdates(manual: false) }
+        }
         let values = StatusIcon.values(selected: store.settings.menuBarItems, catalog: store.settings.catalog,
                                        readings: (model?.metrics ?? []) + (store.opencode?.metrics ?? []) + store.claudeMetrics + store.deepSeekMetrics + (store.antigravity?.metrics ?? []),
                                        staleMinutes: store.settings.staleMinutes)
@@ -792,6 +781,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(nil)
             return
+        }
+        store.updater.syncHistory()
+        pendingUpdateCheck = !store.settings.ready
+        if store.settings.ready && store.settings.preferences.auto_check_updates {
+            store.updater.checkForUpdates(manual: false)
         }
         let openID = UUID()
         activePopoverID = openID
@@ -930,6 +924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showContextMenu() {
+        store.updater.syncHistory()
         let menu = NSMenu()
         menu.addItem(item("立即查询额度", #selector(refreshNow), "r"))
         menu.addItem(item("打开用量页面", #selector(openUsage), ""))
@@ -1116,6 +1111,10 @@ private final class SectionDrag: ObservableObject {
 struct ModelBreakdown: Equatable {
     var days: Int
     var models: [OpenCodeModel.ModelUsage]
+
+    static func shortName(_ id: String) -> String {
+        id.count > 14 ? String(id.prefix(6)) + "…" + String(id.suffix(7)) : id
+    }
 }
 
 typealias ChartHoverHandler = (String, Bool, [UIModel.Day], ModelBreakdown?, NSRect) -> Void
@@ -1134,17 +1133,28 @@ struct PopoverView: View {
         let maximumHeight = max(120, min(680, (NSScreen.main?.visibleFrame.height ?? 800) - 140))
         VStack(spacing: 0) {
             PopoverUpdateBanner(updater: store.updater)
-            ViewThatFits(in: .vertical) {
-                content.padding(.horizontal, 16).padding(.vertical, 4)
-                ScrollView { content.padding(.horizontal, 16).padding(.vertical, 4) }
+            if store.settings.loadFailed {
+                Text("无法读取设置，请刷新重试").font(.caption).foregroundStyle(.orange).padding(8)
             }
-            .frame(maxHeight: maximumHeight)
+            if store.settings.ready {
+                providerContent(maximumHeight: maximumHeight)
+            } else if !store.settings.loadFailed {
+                ProgressView("正在读取设置…").controlSize(.small).padding()
+            }
             Divider()
             footer.padding(12)
         }
         .frame(width: 320)
         .fixedSize(horizontal: false, vertical: true)
         .background(VisualEffectView().ignoresSafeArea())
+    }
+
+    private func providerContent(maximumHeight: CGFloat) -> some View {
+        ViewThatFits(in: .vertical) {
+            content.padding(.horizontal, 16).padding(.vertical, 4)
+            ScrollView { content.padding(.horizontal, 16).padding(.vertical, 4) }
+        }
+        .frame(maxHeight: maximumHeight)
     }
 
     private var content: some View {
@@ -1207,26 +1217,24 @@ struct PopoverView: View {
                     let display = store.settings.preferences.display
                     let mode = display == "used" ? "已用" : "剩余"
                     let amount = first.amount(display: display)
-                    QuotaGauge(label: first.label, mode: mode, amount: amount, fraction: amount / 100,
-                               format: .percent, animate: animateBar).id(report.updated)
-                    if let reset = first.reset {
-                        Text(quotaResetText(reset, countdown: store.settings.preferences.show_countdown))
-                            .font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    VStack(alignment: .leading, spacing: 7) {
+                        QuotaGauge(label: first.label, mode: mode, amount: amount, fraction: amount / 100,
+                                   format: .percent, animate: animateBar).id(report.updated)
+                        if let reset = first.reset {
+                            Text(quotaResetText(reset, countdown: store.settings.preferences.show_countdown))
+                                .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        }
                     }
                     ForEach(report.windows.dropFirst()) { window in
-                        HStack {
-                            Text(window.label)
-                            Spacer()
-                            Text("\(mode) \(Int(window.amount(display: display).rounded()))%").monospacedDigit()
-                        }.font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        SecondaryQuotaRow(label: window.label, mode: mode, amount: window.amount(display: display),
+                                          reset: window.reset.map { quotaResetText($0, countdown: store.settings.preferences.show_countdown) })
                     }
                     let low = report.windows.filter {
                         quotaIsLow(used: $0.used, updated: report.updated, reset: $0.reset, preferences: store.settings.preferences)
                     }.map(\.label)
                     if !low.isEmpty { LowQuotaNotice(labels: low) }
                     if let stamp = report.updated {
-                        Text("更新于 \(Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption).foregroundStyle(.secondary)
+                        UpdateStamp(stamp: stamp, staleMinutes: store.settings.staleMinutes, source: "Claude Code")
                     }
                 } else {
                     Text(store.claude?.statusText ?? "正在读取 Claude Code…")
@@ -1326,21 +1334,9 @@ struct PopoverView: View {
                     .help("ChatGPT 套餐：\(plan)")
             }
             Spacer()
-            Button { store.refresh() } label: {
-                Group {
-                    if store.refreshing {
-                        ProgressView().controlSize(.small).scaleEffect(0.7)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                }
-                .foregroundStyle(.secondary)
-                .frame(width: 16, height: 16)
+            if store.refreshing {
+                ProgressView().controlSize(.small).scaleEffect(0.7)
             }
-            .buttonStyle(.plain)
-            .help("立即查询额度")
-            .disabled(store.refreshing)
         }
     }
 
@@ -1352,34 +1348,22 @@ struct PopoverView: View {
             if let reset = window?.resetText {
                 Text(reset)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
     private func otherWindow(_ window: UIModel.Window, mode: String) -> some View {
-        HStack(spacing: 8) {
-            Text(periodLabel(window.label)).font(.system(size: 11.5)).foregroundStyle(.secondary)
-            Spacer()
-            if window.available, let amount = window.amount {
-                Text("\(mode) \(Int(amount.rounded()))%")
-                    .font(.system(size: 11.5))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(window.status ?? "未提供")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .help(window.reason ?? "")
-            }
-        }
+        SecondaryQuotaRow(label: window.label, mode: mode, amount: window.available ? window.amount : nil,
+                          reset: window.available ? window.resetText : window.reason, status: window.status)
     }
 
     private func summary(_ model: UIModel) -> some View {
-        UsageSummaryView(tokensText: store.settings.preferences.show_tokens ? model.tokens?.text : nil, tokensLabel: model.tokens?.label,
-                         updated: model.updated,
-                         stale: model.stale, history: store.settings.preferences.show_tokens ? model.history : [], source: model.tokensSource,
-                         note: "额度来源：\(model.source)。" + (model.tokensNote ?? "本机日志估算，按本机时区统计。")) { hovering, anchor in
+        let showingUsage = store.settings.preferences.show_tokens && model.tokens != nil
+        return UsageSummaryView(tokensText: showingUsage ? model.tokens?.text : nil, tokensLabel: model.tokens?.label,
+                         updated: model.quotaUpdated.map(updateTime) ?? model.updated,
+                         stale: model.stale, history: showingUsage ? model.history : [], source: showingUsage ? model.tokensSource : model.source,
+                         note: showingUsage ? "额度来源：\(model.source)。" + (model.tokensNote ?? "本机日志估算，按本机时区统计。") : nil) { hovering, anchor in
             onHoverChange?(openID.uuidString + "-codex", hovering,
                            store.settings.preferences.show_tokens ? model.history : [], nil, anchor)
         }
@@ -1653,6 +1637,7 @@ struct LoginRow: View {
     let message: String
     let command: String
     let help: String
+    var actionTitle = "登录"
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1660,7 +1645,8 @@ struct LoginRow: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Spacer(minLength: 4)
-            Button("登录") { TerminalCommand.run(command) }
+            Button(actionTitle) { TerminalCommand.run(command) }
+                .fixedSize()
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 8)
@@ -1738,9 +1724,16 @@ struct OpenCodeCard: View {
         VStack(alignment: .leading, spacing: 13) {
             header
             if let model = store.opencode, model.available {
+                if let failure = store.opencodeMessage {
+                    Label(failure, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11)).foregroundStyle(.orange)
+                }
                 quota(model)
                 if store.settings.preferences.show_tokens, let stats = model.stats {
                     statsView(stats, model: model)
+                }
+                if let stamp = model.updated, store.opencodeMessage != nil || !store.settings.preferences.show_tokens || model.stats == nil {
+                    UpdateStamp(stamp: stamp, staleMinutes: store.settings.staleMinutes, source: "OpenCode")
                 }
             } else if store.opencodeRefreshing && store.opencode == nil {
                 HStack(spacing: 8) {
@@ -1750,12 +1743,13 @@ struct OpenCodeCard: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Text(store.opencode?.reason ?? store.opencodeMessage ?? "未检测到 OpenCode")
+                Text(store.opencodeMessage ?? store.opencode?.reason ?? "未检测到 OpenCode")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text("安装 OpenCode 后自动显示 Go 额度与本地统计")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                if store.opencodeMessage == nil {
+                    Text("安装 OpenCode 后自动显示 Go 额度与本地统计")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
             }
         }
     }
@@ -1787,15 +1781,12 @@ struct OpenCodeCard: View {
                           format: .percent, animate: animateBar)
                     .id(store.openCodeQuotaRevision)
                 if let reset = primary.resetText {
-                    Text(reset).font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    Text(reset).font(.system(size: 10.5)).foregroundStyle(.secondary)
                 }
             }
-            if meters.count > 1 {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 20) { secondaryMeters(meters, display: model.display) }
-                        .fixedSize()
-                    VStack(alignment: .leading, spacing: 6) { secondaryMeters(meters, display: model.display) }
-                }
+            ForEach(Array(meters.dropFirst())) { meter in
+                SecondaryQuotaRow(label: meter.label, mode: model.display == "remaining" ? "剩余" : "已用",
+                                  amount: meter.amount, reset: meter.resetText)
             }
             if meters.contains(where: \.limited) {
                 HStack(spacing: 6) {
@@ -1818,7 +1809,7 @@ struct OpenCodeCard: View {
                           format: .dollars, animate: animateBar)
                     .id(store.openCodeQuotaRevision)
                 if let reset = primary.resetText {
-                    Text(reset).font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    Text(reset).font(.system(size: 10.5)).foregroundStyle(.secondary)
                 }
             }
             ForEach(Array(budgets.dropFirst())) { budget in
@@ -1834,11 +1825,14 @@ struct OpenCodeCard: View {
             }
         } else if model.showGo == false {
             EmptyView()
+        } else if model.limitsStatus == "ok" && (model.menuBarMeters?.isEmpty == false ||
+            !(store.settings.preferences.opencode_show_rolling || store.settings.preferences.opencode_show_weekly || store.settings.preferences.opencode_show_monthly)) {
+            Text("当前未选择可显示的 Go 额度窗口").font(.system(size: 11.5)).foregroundStyle(.secondary)
         } else if model.limitsStatus == "unsupported" {
             Text("当前 OpenCode 版本暂不支持 Go 额度接口")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-        } else if model.limitsStatus != "signed_out" {
+        } else if model.error != nil || model.limitsStatus != "signed_out" {
             Text(model.error ?? "暂未获取到 OpenCode 额度，请稍后刷新")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -1849,36 +1843,21 @@ struct OpenCodeCard: View {
         }
     }
 
-    private func secondaryMeters(_ meters: [OpenCodeModel.Meter], display: String?) -> some View {
-        ForEach(Array(meters.dropFirst())) { meter in
-            let amount = "\(Int(meter.amount.rounded()))%"
-            HStack(spacing: 5) {
-                Text(periodLabel(meter.label))
-                Text(amount).monospacedDigit().fontWeight(.medium)
-            }
-            .font(.system(size: 11.5))
-            .foregroundStyle(.secondary)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(meter.label) \(display == "remaining" ? "剩余" : "已用") \(amount)")
-        }
-    }
-
     /// The CLI to sign in with, honouring the configured path.
     private var loginCommand: String {
         let configured = store.settings.opencodeCLIPath
-        let binary = configured.isEmpty ? "opencode" : TerminalCommand.quote(configured)
+        let binary = configured.isEmpty ? "opencode" : TerminalCommand.quote((configured as NSString).expandingTildeInPath)
         return "\(binary) auth login; echo '登录完成，可关闭此窗口'"
     }
 
     private func statsView(_ stats: OpenCodeModel.Stats, model: OpenCodeModel) -> some View {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        let updated = model.updated.map { formatter.string(from: Date(timeIntervalSince1970: $0)) } ?? "—"
+        let timestamp = stats.updated ?? model.updated
+        let updated = timestamp.map(updateTime) ?? "—"
         let history = stats.history ?? []
         let note = stats.error ?? "近 \(model.days ?? 7) 日合计：\(stats.totalText) tokens · "
             + statsSubtitle(stats) + modelNote(stats)
         return UsageSummaryView(tokensText: stats.todayText ?? "—", updated: updated,
-                                stale: model.updated.map { Date().timeIntervalSince1970 - $0 > Double(store.settings.staleMinutes * 60) } ?? false,
+                                stale: timestamp.map { Date().timeIntervalSince1970 - $0 > Double(store.settings.staleMinutes * 60) } ?? false,
                                 history: history, source: "本机统计", note: note) { hovering, anchor in
             onHoverChange?(openID.uuidString + "-opencode", hovering, history,
                            ModelBreakdown(days: model.days ?? 7, models: stats.models ?? []), anchor)
@@ -1887,7 +1866,7 @@ struct OpenCodeCard: View {
 
     private func statsSubtitle(_ stats: OpenCodeModel.Stats) -> String {
         var parts: [String] = []
-        if let cost = stats.cost {
+        if store.settings.preferences.opencode_show_cost, let cost = stats.cost {
             parts.append(dollars(cost))
         }
         parts.append("\(stats.sessions) 会话")
@@ -1926,7 +1905,9 @@ struct AntigravityCard: View {
                     ProgressView().controlSize(.small).scaleEffect(0.7)
                 }
             }
-            if let model = store.antigravity, model.available {
+            if store.antigravityRefreshing && store.antigravity?.groups.isEmpty != false {
+                Text("正在查询 Antigravity…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            } else if let model = store.antigravity, model.available {
                 let groups = model.popupGroups(prefs)
                 if !groups.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1935,7 +1916,7 @@ struct AntigravityCard: View {
                         }
                     }
                     let visibleBuckets = groups.flatMap(\.buckets)
-                    if visibleBuckets.contains(where: \.limited) {
+                    if visibleBuckets.contains(where: { $0.limited && ($0.resetsAt ?? .infinity) > Date().timeIntervalSince1970 }) {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
                             Text("部分模型分组额度已用尽，等待重置")
@@ -1949,7 +1930,16 @@ struct AntigravityCard: View {
                         if !low.isEmpty { LowQuotaNotice(labels: low) }
                     }
                 }
-                if model.authRequired == true {
+                if model.verificationRequired == true {
+                    VStack(alignment: .leading, spacing: 5) {
+                        LoginRow(message: "需要验证 Google 账号",
+                                 command: Self.verificationCommand(cli: prefs.antigravity_cli),
+                                 help: "在终端运行 agy usage --json 获取验证链接",
+                                 actionTitle: "打开终端")
+                        Text("打开终端中的链接，完成验证后刷新。")
+                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    }
+                } else if model.authRequired == true {
                     LoginRow(message: "未登录 Antigravity",
                              command: loginCommand,
                              help: "在终端中执行 agy acp --login")
@@ -1964,24 +1954,7 @@ struct AntigravityCard: View {
                         .foregroundStyle(.secondary)
                 }
                 if let stamp = model.updated {
-                    let stale = Date().timeIntervalSince1970 - stamp > Double(prefs.stale_minutes * 60)
-                    HStack(spacing: 6) {
-                        Text("更新于 \(Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .shortened)) · Antigravity CLI")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        if stale {
-                            Text("已过时")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                }
-            } else if store.antigravityRefreshing && store.antigravity == nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("正在查询 Antigravity…")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                    UpdateStamp(stamp: stamp, staleMinutes: prefs.stale_minutes, source: "Antigravity CLI")
                 }
             } else {
                 Text(store.antigravity?.reason ?? store.antigravityMessage ?? "未检测到 Antigravity CLI")
@@ -2007,26 +1980,11 @@ struct AntigravityCard: View {
                 if let reset = primary.resetText {
                     Text(reset)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
             }
             ForEach(Array(group.buckets.dropFirst())) { bucket in
-                HStack(spacing: 8) {
-                    Text(periodLabel(bucket.label))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    if let reset = bucket.resetText {
-                        Text(reset)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    Text("\(mode) \(Int(bucket.amount.rounded()))%")
-                        .font(.system(size: 11.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
+                SecondaryQuotaRow(label: bucket.label, mode: mode, amount: bucket.amount, reset: bucket.resetText)
             }
         }
     }
@@ -2035,10 +1993,17 @@ struct AntigravityCard: View {
         Self.loginCommand(cli: store.settings.preferences.antigravity_cli)
     }
 
-    static func loginCommand(cli: String) -> String {
+    private static func executable(cli: String) -> String {
         let configured = cli.trimmingCharacters(in: .whitespacesAndNewlines)
-        let binary = configured.isEmpty ? "agy" : TerminalCommand.quote((configured as NSString).expandingTildeInPath)
-        return "\(binary) acp --login; echo '登录完成，可关闭此窗口'"
+        return configured.isEmpty ? "agy" : TerminalCommand.quote((configured as NSString).expandingTildeInPath)
+    }
+
+    static func loginCommand(cli: String) -> String {
+        "\(executable(cli: cli)) acp --login && echo '登录完成，可关闭此窗口'"
+    }
+
+    static func verificationCommand(cli: String) -> String {
+        "\(executable(cli: cli)) usage --json"
     }
 }
 
@@ -2051,6 +2016,46 @@ func dollars(_ value: Double) -> String {
 private func periodLabel(_ label: String) -> String {
     guard label.hasSuffix("额度"), label.count > 2 else { return label }
     return String(label.dropLast(2)).trimmingCharacters(in: .whitespaces)
+}
+
+private struct SecondaryQuotaRow: View {
+    let label: String
+    let mode: String
+    let amount: Double?
+    let reset: String?
+    var status: String? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(periodLabel(label)).layoutPriority(1)
+            if let reset {
+                Text(reset).font(.system(size: 10.5)).lineLimit(1).help(reset)
+            }
+            Spacer(minLength: 4)
+            Text(amount.map { "\(mode) \(Int($0.rounded()))%" } ?? status ?? "未提供")
+                .monospacedDigit().fixedSize()
+        }
+        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+    }
+}
+
+private func updateTime(_ stamp: Double) -> String {
+    let date = Date(timeIntervalSince1970: stamp)
+    return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
+}
+
+private struct UpdateStamp: View {
+    let stamp: Double
+    let staleMinutes: Int
+    let source: String
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("更新于 \(updateTime(stamp)) · \(source)").font(.system(size: 10.5)).foregroundStyle(.secondary)
+            if Date().timeIntervalSince1970 - stamp > Double(staleMinutes * 60) {
+                Text("已过时").font(.system(size: 9, weight: .medium)).foregroundStyle(.orange)
+            }
+        }
+    }
 }
 
 private struct QuotaGauge: View {
@@ -2173,6 +2178,7 @@ struct UsageChartCard: View {
                     .minimumScaleFactor(0.8)
             } else if let models, !models.models.isEmpty {
                 Text(modelBreakdown)
+                    .help(models.models.prefix(2).map(\.id).joined(separator: "\n"))
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -2263,16 +2269,13 @@ struct UsageChartCard: View {
     private var modelBreakdown: String {
         guard let models else { return "" }
         let top = models.models.prefix(2).map { entry in
-            "\(shortModelName(entry.id)) \(Int((entry.share ?? 0).rounded()))%"
+            "\(ModelBreakdown.shortName(entry.id)) \(Int((entry.share ?? 0).rounded()))%"
         }
         var text = "\(models.days)日模型 " + top.joined(separator: " · ")
         if models.models.count > top.count { text += " · 等 \(models.models.count) 个" }
         return text
     }
 
-    private func shortModelName(_ id: String) -> String {
-        id.count > 14 ? String(id.prefix(13)) + "…" : id
-    }
 
 }
 

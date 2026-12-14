@@ -46,6 +46,7 @@ struct AntigravityModel: Codable, Equatable {
     var updated: Double?
     var error: String?
     var authRequired: Bool?
+    var verificationRequired: Bool?
     var metrics: [MenuBarMetric]?
 
     func popupGroups(_ prefs: Preferences) -> [Group] {

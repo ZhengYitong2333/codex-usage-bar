@@ -81,14 +81,54 @@ enum SettingsTests {
         } catch {
             assert(FileManager.default.fileExists(atPath: sentinel.path))
         }
+        func waitFor(_ condition: () -> Bool) -> Bool {
+            let end = Date(timeIntervalSinceNow: 5)
+            while !condition() && Date() < end {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            return condition()
+        }
         let file = temporary.appendingPathComponent("settings.json")
         try defaults.write(to: file, options: .atomic)
-        let settings = AppSettings(file: file, load: {
+        let settings = AppSettings(file: file, initial: payload, load: {
             let prefs = try Preferences.decode(Data(contentsOf: file))
             var catalog = payload.metrics
             for i in catalog.indices { catalog[i].display = prefs.displayMode(for: catalog[i]) }
             return SettingsPayload(settings: prefs, metrics: catalog)
         })
+        func reload() -> Bool {
+            let previous = settings.preferences
+            settings.reloadIfChanged()
+            assert(waitFor { !settings.loading })
+            return previous != settings.preferences
+        }
+        let stalled = temporary.appendingPathComponent("stalled.py")
+        try "import time; time.sleep(20)".write(to: stalled, atomically: true, encoding: .utf8)
+        let before = Date()
+        do {
+            _ = try pythonOutput(script: stalled, arguments: [], timeout: 0.2)
+            assertionFailure("A stalled helper must time out")
+        } catch { assert(Date().timeIntervalSince(before) < 3) }
+        let slowFile = temporary.appendingPathComponent("slow.json")
+        try defaults.write(to: slowFile)
+        let slow = AppSettings(file: slowFile) {
+            assert(!Thread.isMainThread)
+            let prefs = try Preferences.decode(Data(contentsOf: slowFile))
+            if prefs.display == "remaining" {
+                try Data().write(to: temporary.appendingPathComponent("loading"))
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            return SettingsPayload(settings: prefs, metrics: payload.metrics)
+        }
+        assert(waitFor { FileManager.default.fileExists(atPath: temporary.appendingPathComponent("loading").path) })
+        assert(!slow.ready)
+        var newer = payload.settings
+        newer.display = "used"
+        try JSONEncoder().encode(newer).write(to: slowFile, options: .atomic)
+        var observed: [String] = []
+        slow.onChange = { observed.append(slow.preferences.display) }
+        assert(waitFor { slow.ready })
+        assert(observed == ["used"])
         var refreshes = 0
         settings.onChange = { refreshes += 1 }
         var changed = payload.settings
@@ -96,13 +136,15 @@ enum SettingsTests {
         changed.stale_minutes = 60
         changed.menu_bar_items = [unknown]
         try JSONEncoder().encode(changed).write(to: file, options: .atomic)
-        assert(settings.reloadIfChanged())
+        assert(reload())
         assert(settings.staleMinutes == 60 && settings.menuBarItems == [unknown])
-        assert(!settings.reloadIfChanged() && refreshes == 1)
+        assert(!reload() && refreshes == 1)
         try Data("invalid".utf8).write(to: file, options: .atomic)
-        assert(!settings.reloadIfChanged() && refreshes == 1 && settings.staleMinutes == 60)
+        assert(!reload() && refreshes == 1 && settings.staleMinutes == 60 && settings.loadFailed)
+        settings.reloadIfChanged(poll: true)
+        assert(!settings.loading)
         try JSONEncoder().encode(payload.settings).write(to: file, options: .atomic)
-        assert(settings.reloadIfChanged() && refreshes == 2 && settings.staleMinutes == 15)
+        assert(reload() && refreshes == 2 && settings.staleMinutes == 15 && !settings.loadFailed)
 
         // Change settings while a quota subprocess is still producing its old response.
         let fixture = temporary.appendingPathComponent("quota.py")
@@ -122,15 +164,8 @@ enum SettingsTests {
         sourcePrefs.show_opencode = true
         sourcePrefs.menu_bar_items = [.init(provider: "opencode", meter: "weekly")]
         try JSONEncoder().encode(sourcePrefs).write(to: file)
-        assert(settings.reloadIfChanged())
+        assert(reload())
         let usage = UsageStore(settings: settings, script: fixture)
-        func waitFor(_ condition: () -> Bool) -> Bool {
-            let end = Date(timeIntervalSinceNow: 5)
-            while !condition() && Date() < end {
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
-            }
-            return condition()
-        }
         // A complete quota line must reach the UI while daily usage is still blocked.
         let streamFixture = temporary.appendingPathComponent("stream.py")
         let streamModel = temporary.appendingPathComponent("stream-model.json")
@@ -153,7 +188,7 @@ enum SettingsTests {
         model['tokens'] = {'text': '75', 'raw': 75}
         print(json.dumps(model), flush=True)
         """.write(to: streamFixture, atomically: true, encoding: .utf8)
-        let streamSettings = AppSettings(file: temporary.appendingPathComponent("stream-settings.json"), load: { payload })
+        let streamSettings = AppSettings(file: temporary.appendingPathComponent("stream-settings.json"), initial: payload)
         let streamed = UsageStore(settings: streamSettings, script: streamFixture)
         let streamDecoder = JSONDecoder()
         streamDecoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -182,12 +217,15 @@ enum SettingsTests {
             editor.draft.width = 32
             editor.save()
             assert(editor.busy)
+            editor.applyExternalSkip("2.1.9")
             editor.draft.width = 40
             editor.draft.value_size = 15
             let flushed = await editor.flush()
             assert(flushed && editor.saved.width == 40 && editor.saved.value_size == 15)
             let serialWrites = await recorder.writes
             assert(serialWrites.count == 3 && notifications == 3)
+            assert(editor.saved.skipped_version == "2.1.9")
+            assert(serialWrites.allSatisfy { !String(decoding: $0, as: UTF8.self).contains("skipped_version") })
             await recorder.setFailure(true)
             editor.draft.display = "used"
             let failedFlush = await editor.flush()
@@ -213,11 +251,19 @@ enum SettingsTests {
             assert(editor.draft.label_size == 7 && editor.draft.refresh_minutes == 30 && editor.draft.display == "used")
             assert(editor.draft.enabled_sources == ["opencode"] && editor.draft.menu_bar_items == [opencode.id])
             editor.draft.label_size = 9
-            editor.applyDefaults(payload.settings, appearance: false)
+            editor.applyExternalSkip("2.2.0")
+            assert(editor.saved.skipped_version == "2.2.0" && editor.draft.skipped_version == "2.2.0")
+            editor.draft.auto_check_updates = false
+            editor.restoreDefaults(appearance: false)
+            assert(!editor.draft.auto_check_updates)
             assert(editor.draft.label_size == 9 && editor.draft.refresh_minutes == 5 && editor.draft.display == "remaining")
             assert(editor.draft.opencode_cli == "/example/opencode" && editor.draft.enabled_sources == ["opencode"])
             let finalFlush = await editor.flush()
-            assert(finalFlush)
+            assert(finalFlush && !editor.saved.auto_check_updates && editor.saved.skipped_version == "2.2.0")
+            editor.draft.auto_check_updates = true
+            editor.restoreDefaults(appearance: false)
+            let enabledFlush = await editor.flush()
+            assert(enabledFlush && editor.saved.auto_check_updates)
             autosaveDone = true
         }
         assert(waitFor { autosaveDone }, "Autosave did not finish")
@@ -225,6 +271,10 @@ enum SettingsTests {
         var visual = payload.settings
         visual.label_size = 9; visual.width = 44; visual.refresh_minutes = 2
         visual.display = "used"; visual.show_countdown = false
+        visual.opencode_show_cost = false
+        visual.opencode_show_rolling = false
+        visual.opencode_show_weekly = false
+        visual.opencode_show_monthly = false
         for provider in ["codex", "opencode", "claude", "deepseek", "antigravity"] {
             assert(!visual.needsQuery(comparedTo: payload.settings, provider: provider))
         }
@@ -240,7 +290,7 @@ enum SettingsTests {
         assert(waitFor { FileManager.default.fileExists(atPath: temporary.appendingPathComponent("started").path) })
         sourcePrefs.display = "used"
         try JSONEncoder().encode(sourcePrefs).write(to: file)
-        assert(settings.reloadIfChanged())
+        assert(reload())
         try Data().write(to: temporary.appendingPathComponent("release"))
         assert(waitFor { usage.opencode?.display == "used" })
         assert(usage.model == nil && usage.openCodeQuotaRevision == 1)
@@ -248,10 +298,48 @@ enum SettingsTests {
         usage.onModel = { _ in redraws += 1 }
         sourcePrefs.label_size = 9
         try JSONEncoder().encode(sourcePrefs).write(to: file)
-        assert(settings.reloadIfChanged())
+        assert(reload())
         assert(redraws == 1 && !usage.opencodeRefreshing && !usage.refreshing,
                "Changing typography must redraw without querying providers")
 
+        let ocScript = temporary.appendingPathComponent("oc.py")
+        try """
+        import json, pathlib, sys, time
+        assert sys.argv[1:] == ['--opencode-stream']
+        root = pathlib.Path(__file__).parent
+        meter = dict(key='weekly', label='每周额度', used=21, remaining=79, amount=79, limited=False)
+        model = dict(available=True, limits_status='ok', menu_bar_meters=[meter], updated=1234, days=7)
+        print(json.dumps(model), flush=True)
+        for _ in range(500):
+            if (root / 'stats-ready').exists(): break
+            time.sleep(.01)
+        model['stats'] = dict(tokens=dict(input=42,output=0,reasoning=0,cache_read=0,cache_write=0),
+            total=42,total_text='42',input_text='42',output_text='0',sessions=1,active_days=1,streak=1,activity=[])
+        print(json.dumps(model))
+        """.write(to: ocScript, atomically: true, encoding: .utf8)
+        let ocSettings = AppSettings(file: temporary.appendingPathComponent("oc-settings"), initial:
+            SettingsPayload(settings: sourcePrefs, metrics: payload.metrics))
+        let oc = UsageStore(settings: ocSettings, script: ocScript)
+        oc.refresh()
+        assert(waitFor { oc.opencode?.goMeters?.first?.amount == 21 })
+        assert(oc.opencodeRefreshing && oc.opencode?.stats == nil)
+        try Data().write(to: temporary.appendingPathComponent("stats-ready"))
+        assert(waitFor { !oc.opencodeRefreshing })
+        assert(oc.opencode?.stats?.total == 42 && oc.openCodeQuotaRevision == 1)
+        var filtered = oc.opencode!
+        filtered.applyPreferences(visual)
+        assert(filtered.goMeters?.isEmpty == true && filtered.menuBarMeters?.count == 1)
+        filtered.applyPreferences(sourcePrefs)
+        assert(filtered.goMeters?.first?.amount == 21)
+        let goodScript = try Data(contentsOf: ocScript)
+        try "print('not json')".write(to: ocScript, atomically: true, encoding: .utf8)
+        oc.refresh()
+        assert(waitFor { !oc.opencodeRefreshing })
+        assert(oc.opencodeMessage != nil && oc.opencode?.updated == 1234)
+        try goodScript.write(to: ocScript)
+        oc.refresh()
+        assert(waitFor { !oc.opencodeRefreshing })
+        assert(oc.opencodeMessage == nil)
         usage.claude = try JSONDecoder().decode(ClaudeReport.self, from: Data("""
         {"connected":true,"updated":2000,"windows":[{"key":"seven_day","used":31.5,"reset":9000}]}
         """.utf8))
@@ -284,7 +372,16 @@ enum SettingsTests {
             assert(process.terminationStatus == 0 && stderr.isEmpty)
             let arguments = try String(contentsOf: loginOutput)
             assert(arguments == "acp\n--login\n")
+            let verify = Process()
+            verify.executableURL = process.executableURL
+            verify.arguments = ["-c", AntigravityCard.verificationCommand(cli: configured)]
+            verify.environment = process.environment
+            try verify.run()
+            verify.waitUntilExit()
+            let usageArguments = try String(contentsOf: loginOutput)
+            assert(verify.terminationStatus == 0 && usageArguments == "usage\n--json\n")
         }
+        assert(AntigravityCard.verificationCommand(cli: "") == "agy usage --json")
         assert(AntigravityCard.loginCommand(cli: "  ").hasPrefix("agy acp --login"))
 
         let agyDecoder = JSONDecoder()
@@ -329,6 +426,71 @@ enum SettingsTests {
         for provider in ["codex", "opencode", "claude", "deepseek", "antigravity"] {
             assert(!updatePref.needsQuery(comparedTo: payload.settings, provider: provider))
         }
+        // Both apps use the same daily history. A manual check can join a silent check
+        // and explicitly show a version previously skipped without launching a second request.
+        let historyID = "test.update." + UUID().uuidString
+        let history = UserDefaults(suiteName: historyID)!
+        defer { history.removePersistentDomain(forName: historyID) }
+        let updaterFixture = temporary.appendingPathComponent("updater.py")
+        let countFile = temporary.appendingPathComponent("checks")
+        try """
+        import json, pathlib
+        with pathlib.Path(__file__).with_name('checks').open('a') as out:
+            out.write('x')
+        print(json.dumps(dict(status='update_available', current_version='2.1.0',
+                              latest_version='2.2.0', skipped_version='2.2.0',
+                              release_url='https://github.com/', can_auto_install=False)))
+        """.write(to: updaterFixture, atomically: true, encoding: .utf8)
+        let manager = UpdateManager(updaterScript: updaterFixture, history: history)
+        manager.checkForUpdates(manual: false)
+        assert(waitFor { manager.phase == .idle })
+        assert(manager.availableUpdate == nil)
+        var clock = Date()
+        let reopened = UpdateManager(updaterScript: updaterFixture, history: history, now: { clock })
+        reopened.checkForUpdates(manual: false)
+        assert(reopened.phase == .idle && reopened.lastCheckedAt != nil)
+        clock = clock.addingTimeInterval(86400)
+        reopened.checkForUpdates(manual: false)
+        assert(reopened.phase == .checking)
+        reopened.checkForUpdates(manual: true)
+        assert(waitFor { reopened.availableUpdate?.latestVersion == "2.2.0" })
+        reopened.checkForUpdates(manual: true)
+        assert(waitFor { !reopened.phase.isBusy })
+        let checks = try String(contentsOf: countFile, encoding: .utf8)
+        assert(checks == "xxx")
+
+        let peer = UpdateManager(updaterScript: updaterFixture, history: history, now: { clock })
+        peer.syncSkippedVersion("")
+        assert(peer.availableUpdate?.latestVersion == "2.2.0")
+        peer.syncSkippedVersion("2.2.0")
+        assert(peer.availableUpdate == nil)
+        peer.syncSkippedVersion("")
+        peer.checkForUpdates(manual: false)
+        assert(peer.availableUpdate != nil && !peer.phase.isBusy)
+        let previousSuccess = peer.lastCheckedAt
+        clock = clock.addingTimeInterval(86400)
+        try "print('invalid')".write(to: updaterFixture, atomically: true, encoding: .utf8)
+        peer.checkForUpdates(manual: false)
+        assert(waitFor { !peer.phase.isBusy })
+        assert(peer.lastCheckError != nil && peer.lastCheckedAt == previousSuccess)
+        let retry = UpdateManager(updaterScript: updaterFixture, history: history, now: { clock })
+        retry.syncSkippedVersion("")
+        assert(retry.availableUpdate != nil)
+        retry.checkForUpdates(manual: false)
+        assert(retry.lastCheckError != nil && !retry.phase.isBusy)
+        try """
+        import json
+        print(json.dumps(dict(status='up_to_date',current_version='2.1.1',
+                              release_url='https://github.com/',can_auto_install=False)))
+        """.write(to: updaterFixture, atomically: true, encoding: .utf8)
+        clock = clock.addingTimeInterval(301)
+        retry.checkForUpdates(manual: false)
+        assert(retry.phase == .checking)
+        retry.checkForUpdates(manual: true)
+        assert(waitFor { retry.phase == .upToDate(version: UpdateManager.currentVersion) })
+        assert(retry.lastCheckError == nil && retry.availableUpdate == nil)
+        peer.syncHistory()
+        assert(peer.availableUpdate == nil && peer.lastCheckError == nil)
         let updateDecoder = JSONDecoder()
         updateDecoder.keyDecodingStrategy = .convertFromSnakeCase
         let updateInfo = try updateDecoder.decode(AppUpdateInfo.self, from: Data("""

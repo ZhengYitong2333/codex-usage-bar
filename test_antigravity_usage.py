@@ -103,6 +103,17 @@ class AntigravityUsageTests(unittest.TestCase):
         self.assertEqual(readings['3p_weekly']['used'], 50.0)
         self.assertEqual(readings['auto']['updated'], now)
 
+    def test_automatic_meter_excludes_expired_windows(self):
+        payload = {'groups': [{'name': 'Gemini', 'buckets': [
+            {'id': 'gemini-5h', 'remaining_fraction': 0, 'reset_time': 10},
+            {'id': 'gemini-weekly', 'remaining_fraction': .8, 'reset_time': 30}]}]}
+        model = antigravity_usage.normalize(payload, now=10)
+        self.assertEqual(model['headline']['remaining'], 80)
+        expired = antigravity_usage.normalize(payload, now=31)
+        self.assertIsNone(expired['headline'])
+        self.assertIsNone(metrics.readings('antigravity', expired, settings.validate({}))[0]['used'])
+        self.assertEqual(len(expired['menu_bar_meters']), 2)
+
     def test_normalize_respects_used_display_exact_time_and_expired_resets(self):
         now = antigravity_usage.timestamp('2026-11-27T13:00:00Z')
         model = antigravity_usage.normalize(SAMPLE_PAYLOAD, display='used', show_countdown=False, now=now)
@@ -235,6 +246,28 @@ class AntigravityUsageTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertTrue(model['auth_required'])
         self.assertIn('登录', model['error'])
+
+    def test_verification_is_distinct_from_login_and_does_not_expose_link(self):
+        message = ('Error: Eligibility check failed: Your current account is not eligible for Antigravity. '
+                   'Verify your account to continue. Alternatively, try signing in with another personal Google account. '
+                   'Please verify your account in your browser to continue:\nhttps://example.com/private-check')
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(codex_routes, 'ANTIGRAVITY_ROUTE_FILE', Path(folder) / 'route.json'), \
+             patch.object(codex_routes, 'proxy_settings', return_value=('http://127.0.0.1:7890', '')), \
+             patch.object(antigravity_usage, 'find_antigravity', return_value='/example/agy'), \
+             patch.object(antigravity_usage.subprocess, 'run',
+                          return_value=subprocess.CompletedProcess([], 1, '', message)) as run:
+            model = codex_usage.antigravity_model(settings.DEFAULTS)
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(model['verification_required'])
+        self.assertTrue(model['available'])
+        self.assertFalse(model['auth_required'])
+        self.assertIn('验证', model['error'])
+        self.assertNotIn('private-check', json.dumps(model))
+        self.assertEqual(model['groups'], [])
+        denied = antigravity_usage._classify_error('Your account is not eligible for Antigravity')
+        self.assertNotIsInstance(denied, antigravity_usage.VerificationRequired)
+        self.assertIn('使用条件', str(denied))
 
     def test_oauth_limit_denial_and_invalid_grant_do_not_retry_routes(self):
         for text, auth_required, message in (

@@ -1,4 +1,5 @@
 """Validated settings shared by the native menu bar app and the settings window."""
+import fcntl
 import json
 import os
 import tempfile
@@ -111,6 +112,14 @@ def atomic_write(path, content, mode=0o600):
 
 def save(raw, config=CONFIG):
     """Apply changed keys to the latest file, preserving fields from newer versions."""
+    config.parent.mkdir(parents=True, exist_ok=True)
+    # The settings file itself is replaced, so lock a stable sibling inode.
+    with config.with_name('.' + config.name + '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _save_locked(raw, config)
+
+
+def _save_locked(raw, config):
     if not isinstance(raw, dict):
         raise ValueError('设置格式不正确')
     try:

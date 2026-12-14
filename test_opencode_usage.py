@@ -2,7 +2,7 @@ import datetime as dt
 import os
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
+from threading import Event, Thread
 import json
 import sqlite3
 import tempfile
@@ -208,6 +208,39 @@ class OpenCodeLoginTests(unittest.TestCase):
             result = opencode_usage.query()
         self.assertEqual(result['limits_status'], 'ok')
         self.assertEqual(result['go_meters'][0]['remaining'], 75)
+
+    def test_local_service_error_does_not_prompt_remote_login(self):
+        with patch.object(opencode_usage, 'usage_limits', side_effect=opencode_usage.OpenCodeError('本地服务认证失败')), \
+             patch.object(opencode_usage, 'console_limits', return_value=(None, 'no_credentials')):
+            result = opencode_usage.query(show_stats=False)
+        self.assertEqual(result['limits_status'], 'unavailable')
+        self.assertEqual(result['error'], '本地服务认证失败')
+
+    def test_quota_stream_precedes_statistics_and_keeps_all_windows(self):
+        events = []
+        started, displayed = Event(), Event()
+
+        def stats(*args):
+            started.set()
+            self.assertTrue(displayed.wait(2))
+            return {'tokens': {'input': 31}}, [], None
+
+        def limits():
+            self.assertTrue(started.wait(2))
+            return {'go': {'rolling': {'percent': 25}}}, 'ok'
+
+        def display(partial):
+            events.append(partial)
+            displayed.set()
+
+        with patch.object(opencode_usage, 'usage_limits', side_effect=limits), \
+             patch.object(opencode_usage, 'collect_stats', side_effect=stats):
+            final = opencode_usage.query(show_rolling=False, on_quota=display)
+        self.assertEqual(events[0]['menu_bar_meters'][0]['remaining'], 75)
+        self.assertEqual(events[0]['go_meters'], [])
+        self.assertIsNone(events[0]['stats'])
+        self.assertEqual(final['stats']['total'], 31)
+        self.assertEqual(events[0]['updated'], final['updated'])
 
     def test_console_error_survives_query_fallback(self):
         with patch.object(opencode_usage, 'find_opencode', return_value='/test/opencode'), \

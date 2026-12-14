@@ -45,20 +45,25 @@ struct SettingsView: View {
                     .menuStyle(.borderlessButton).fixedSize().font(.system(size: 12))
                     .frame(maxWidth: .infinity, alignment: .leading).padding(16)
                 }
-            }.frame(width: 190)
+            }.frame(width: 190).disabled(!store.settingsLoaded)
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 if store.failed || !store.message.isEmpty {
                     HStack {
                         Text(store.message).font(.system(size: 12)).foregroundStyle(store.failed ? Color.red : Color.secondary)
                         Spacer(minLength: 8)
-                        if store.failed && store.hasEdits {
+                        if store.failed && !store.settingsLoaded {
+                            Button("重新读取") { store.loadInitial() }
+                        } else if store.failed && store.hasEdits {
                             Button("重试") { store.save() }
                             Button("放弃更改") { store.discardPending() }
                         }
                     }.padding(.horizontal, 24).padding(.vertical, 8)
                 }
-                detail
+                Group {
+                    if store.settingsLoaded { detail }
+                    else if !store.failed { ProgressView("正在读取设置…") }
+                }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .id(store.selectedTab)
                     .disabled(!store.settingsLoaded)
@@ -69,7 +74,19 @@ struct SettingsView: View {
         .font(.system(size: 14))
         .frame(minWidth: 650, idealWidth: 780, maxWidth: 920, minHeight: 500, idealHeight: 720, maxHeight: 900)
         .background(SettingsWindowLifecycle(store: store, title: title))
-        .task(id: store.selectedTab) {
+        .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("local.codexusage.settingsChanged"))
+            .receive(on: DispatchQueue.main)) { notification in
+            if !preview, let version = notification.userInfo?["skipped_version"] as? String {
+                store.applyExternalSkip(version)
+            }
+        }
+        .onChange(of: store.draft.skipped_version) { updater.syncSkippedVersion($0) }
+        .task(id: store.settingsLoaded ? store.selectedTab : "") {
+            guard store.settingsLoaded else { return }
+            if store.selectedTab == "about" && !preview {
+                updater.syncHistory()
+                updater.syncSkippedVersion(store.draft.skipped_version)
+            }
             if source == .codex && !preview { await store.refreshAvailability() }
         }
         .alert(restoringAppearance ? "恢复外观默认值？" : "恢复通用默认设置？",
@@ -181,6 +198,7 @@ struct SettingsView: View {
                 LabeledContent("当前版本", value: "v\(UpdateManager.currentVersion)")
                 Divider()
                 Toggle("自动检查更新", isOn: $store.draft.auto_check_updates)
+                    .help("每天首次打开额度弹窗时检查，失败 5 分钟后可在下次打开时重试")
                 if !store.draft.skipped_version.isEmpty {
                     Divider()
                     settingsRow("已跳过版本") {
@@ -256,7 +274,7 @@ struct SettingsView: View {
                 } label: { Label("添加项目…", systemImage: "plus") }
                 .menuStyle(.borderlessButton).fixedSize()
             }
-            SettingsGroup {
+            SettingsGroup(footer: appearanceExpanded ? "字号较大时，会自动限制偏移并缩放文字，避免两行重叠。" : nil) {
                 DisclosureGroup("外观微调", isExpanded: $appearanceExpanded) {
                     Divider().padding(.vertical, 4)
                     stepper("标签字号", value: $store.draft.label_size, range: 6...10)
@@ -474,6 +492,20 @@ private struct UpdateSettingsControl: View {
                 Spacer(minLength: 8)
                 actionButtons
             }
+            if let error = updater.lastCheckError {
+                switch updater.phase {
+                case .idle, .available:
+                    HStack {
+                        Text("上次检查失败，" + error).font(.caption).foregroundStyle(.orange)
+                        if case .available = updater.phase {
+                            Button("重新检查") {
+                                if !preview { updater.checkForUpdates(manual: true) }
+                            }
+                        }
+                    }
+                default: EmptyView()
+                }
+            }
             if case .downloading(_, let progress, let downloaded, let total) = updater.phase {
                 VStack(alignment: .leading, spacing: 4) {
                     if let progress {
@@ -506,7 +538,12 @@ private struct UpdateSettingsControl: View {
     @ViewBuilder private var statusLabel: some View {
         switch updater.phase {
         case .idle:
-            Text("点击检查 GitHub 最新发布版本").foregroundStyle(.secondary)
+            if let checked = updater.lastCheckedAt {
+                Text("上次检查 \(checked.formatted(date: .abbreviated, time: .shortened))")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("点击检查 GitHub 最新发布版本").foregroundStyle(.secondary)
+            }
         case .checking:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)

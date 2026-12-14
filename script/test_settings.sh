@@ -25,4 +25,5 @@ xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
   "$project_root/SettingsStore.swift" "$project_root/SettingsView.swift" \
   "$project_root/SourceAccountSettings.swift" "$project_root/SettingsWindowLifecycle.swift" \
   "$project_root/script/test_settings_ui.swift" -o "$project_root/.build/test-settings-ui"
+ditto "$project_root/Resources/Brands" "$project_root/.build/Brands"
 "$project_root/.build/test-settings-ui" "$project_root"
