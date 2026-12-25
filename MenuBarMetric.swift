@@ -42,8 +42,10 @@ struct MenuBarMetric: Codable, Equatable, Identifiable {
             let bounded = min(100, max(0, used))
             return "\(Int((display == "used" ? bounded : 100 - bounded).rounded()))%"
         }
-        return MenuBarValue(label: shortLabel, value: (value ?? "—") + (stale ? "!" : ""), stale: stale,
-                            tooltip: label + (value.map { "：\(mode) " + $0 } ?? "：暂无数据")
+        let missingText = provider == "antigravity" ? "未返回" : "—"
+        let missingTooltip = provider == "antigravity" ? "：账户接口未返回该窗口" : "：暂无数据"
+        return MenuBarValue(label: shortLabel, value: (value ?? missingText) + (stale ? "!" : ""), stale: stale,
+                            tooltip: label + (value.map { "：\(mode) " + $0 } ?? missingTooltip)
                                 + (stale ? "（记录已过时）" : ""))
     }
 

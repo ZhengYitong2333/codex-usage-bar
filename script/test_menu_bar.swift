@@ -38,6 +38,8 @@ enum MenuBarTests {
         let agyFixed = catalog.first { $0.provider == "antigravity" && $0.meter == "gemini_5h" }!
         assert(MenuBarMetric.selection([agyAuto.id, other.id], metric: agyFixed, enabled: true, catalog: catalog) == [other.id, agyFixed.id])
         assert(MenuBarMetric.selection([agyFixed.id, other.id], metric: agyAuto, enabled: true, catalog: catalog) == [other.id, agyAuto.id])
+        assert(agyFixed.reading(used: nil, display: "remaining").value == "未返回")
+        assert(agyFixed.reading(used: nil, display: "remaining").tooltip.contains("接口未返回该窗口"))
         var balance = catalog.first { $0.isBalance }!
         assert(balance.reading(used: 18, display: "used").value == "—")
         balance.balanceAmount = "123.4567"; balance.balanceCurrency = "CNY"
