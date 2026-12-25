@@ -43,6 +43,7 @@ struct AntigravityModel: Codable, Equatable {
     var groups: [Group]
     var headline: Headline?
     var menuBarMeters: [Bucket]?
+    var missingWindows: [String]?
     var updated: Double?
     var error: String?
     var authRequired: Bool?

@@ -40,6 +40,12 @@ BUCKET_KEYS = {
     '3p-weekly': ('3p', 'weekly', '3p_weekly'),
 }
 CANONICAL_KEYS = frozenset(item[2] for item in BUCKET_KEYS.values())
+MISSING_WINDOW_LABELS = {
+    'gemini_5h': 'Gemini 5 小时',
+    'gemini_weekly': 'Gemini 每周',
+    '3p_5h': 'Claude/GPT 5 小时',
+    '3p_weekly': 'Claude/GPT 每周',
+}
 GROUP_LABELS = {'gemini': 'Gemini 模型', '3p': 'Claude / GPT'}
 GROUP_SHORT_LABELS = {'gemini': 'Gemini', '3p': 'Claude/GPT'}
 WINDOW_ORDER = {'5h': 0, 'weekly': 1}
@@ -373,6 +379,8 @@ def normalize(payload, *, display='remaining', show_countdown=True, now=None):
         'groups': groups,
         'headline': headline,
         'menu_bar_meters': menu_bar_meters,
+        'missing_windows': [MISSING_WINDOW_LABELS[key] for key in ('gemini_5h', 'gemini_weekly', '3p_5h', '3p_weekly')
+                           if key not in seen_keys],
         'updated': now,
         'error': None,
         'auth_required': False,
@@ -387,6 +395,7 @@ def empty(reason=None, *, error=None, auth_required=False, available=False):
         'groups': [],
         'headline': None,
         'menu_bar_meters': [],
+        'missing_windows': [],
         'updated': None,
         'error': error,
         'auth_required': auth_required,

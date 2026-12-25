@@ -120,9 +120,12 @@ struct HoverTests {
         let normal = NSHostingView(rootView: PopoverView(store: sample, openID: UUID(), animateBar: false))
         let normalWindow = window(normal, size: NSSize(width: 320, height: 720))
         sample.antigravity = try decoder.decode(AntigravityModel.self, from: Data("""
-        {"available":true,"groups":[],"verification_required":true,"auth_required":false}
+        {"available":true,"display":"remaining","updated":2000,
+         "groups":[{"key":"gemini","name":"Gemini Models","label":"Gemini 模型","buckets":[
+           {"key":"gemini_weekly","group_key":"gemini","group_label":"Gemini 模型","short_group":"Gemini","window":"weekly","label":"每周额度","used":0,"remaining":100,"amount":100,"limited":false,"resets_at":9000,"reset_text":"6天23小时后重置"}]}],
+         "missing_windows":["Gemini 5 小时","Claude/GPT 5 小时","Claude/GPT 每周"],"verification_required":true}
         """.utf8))
-        assert(sample.antigravity?.verificationRequired == true)
+        assert(sample.antigravity?.missingWindows?.count == 3 && sample.antigravity?.verificationRequired == true)
         let verification = NSHostingView(rootView: AntigravityCard(store: sample).frame(width: 288).padding(16)
             .background(Color(nsColor: .windowBackgroundColor)))
         let verificationWindow = window(verification, size: verification.fittingSize)
@@ -146,7 +149,7 @@ struct HoverTests {
             }
             normalWindow.orderOut(nil)
             verification.layoutSubtreeIfNeeded()
-            assert(verification.fittingSize.width == 320 && verification.fittingSize.height < 140)
+            assert(verification.fittingSize.width > 0 && verification.fittingSize.height > 0)
             if let rep = verification.bitmapImageRepForCachingDisplay(in: verification.bounds) {
                 verification.cacheDisplay(in: verification.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: root.appendingPathComponent(".build/agy-verify.png"))

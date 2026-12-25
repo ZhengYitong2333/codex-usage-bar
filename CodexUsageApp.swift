@@ -1930,6 +1930,12 @@ struct AntigravityCard: View {
                         if !low.isEmpty { LowQuotaNotice(labels: low) }
                     }
                 }
+                if let missing = model.missingWindows, !missing.isEmpty {
+                    Label("接口未返回：" + missing.joined(separator: "、"), systemImage: "info.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if model.verificationRequired == true {
                     VStack(alignment: .leading, spacing: 5) {
                         LoginRow(message: "需要验证 Google 账号",

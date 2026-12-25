@@ -93,6 +93,7 @@ class AntigravityUsageTests(unittest.TestCase):
         self.assertEqual(model['headline']['key'], '3p_5h')
         self.assertEqual(model['headline']['used'], 100.0)
         self.assertIn('Claude/GPT', model['headline']['label'])
+        self.assertEqual(model['missing_windows'], [])
 
         readings = {m['meter']: m for m in metrics.readings('antigravity', model, settings.validate({}))}
         self.assertEqual(readings['auto']['used'], 100.0)
@@ -102,6 +103,13 @@ class AntigravityUsageTests(unittest.TestCase):
         self.assertEqual(readings['3p_5h']['used'], 100.0)
         self.assertEqual(readings['3p_weekly']['used'], 50.0)
         self.assertEqual(readings['auto']['updated'], now)
+
+    def test_missing_windows_are_reported_without_inventing_quota(self):
+        payload = {'groups': [{'name': 'Gemini', 'buckets': [
+            {'id': 'gemini-weekly', 'remaining_fraction': 1, 'reset_time': 9999999999}]}]}
+        model = antigravity_usage.normalize(payload, now=1)
+        self.assertEqual(model['missing_windows'], ['Gemini 5 小时', 'Claude/GPT 5 小时', 'Claude/GPT 每周'])
+        self.assertEqual([bucket['key'] for bucket in model['groups'][0]['buckets']], ['gemini_weekly'])
 
     def test_automatic_meter_excludes_expired_windows(self):
         payload = {'groups': [{'name': 'Gemini', 'buckets': [
